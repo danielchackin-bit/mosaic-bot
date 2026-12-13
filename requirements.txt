@@ -1,4 +1,3 @@
 aiogram==3.13.1
 pillow==10.4.0
-pip install telethon
-pip install aiogram==3.13.1 pillow==10.4.0 telethon==1.36.0
+telethon==1.36.0
