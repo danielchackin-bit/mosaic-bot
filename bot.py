@@ -10,17 +10,21 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
+from telethon import TelegramClient
 
-# Токен берется из переменной окружения. НЕ ПИШИ ЕГО В КОД, если выкладываешь на GitHub!
+# --- НАСТРОЙКИ ---
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-
-if not BOT_TOKEN:
-    raise ValueError("Не найден BOT_TOKEN. Установи переменную окружения BOT_TOKEN.")
+API_ID = int(os.getenv("API_ID", 0))         # Получи на my.telegram.org
+API_HASH = os.getenv("API_HASH", "")         # Получи на my.telegram.org
+# ----------------
 
 logging.basicConfig(level=logging.INFO)
 
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
+
+# Клиент для работы от твоего лица (Юзербот)
+user_client = TelegramClient('user_session', API_ID, API_HASH)
 
 class Cut(StatesGroup):
     waiting_grid = State()
@@ -114,21 +118,50 @@ async def on_grid(message: Message, state: FSMContext):
 
     await message.answer(f"Режу на {cols}×{rows} = {total} кусков.\nВыкладывай по порядку: 1 → {total}.")
 
-    for idx, piece in pieces:
-        buf = image_to_bytes(piece)
-        await message.answer_photo(
-            BufferedInputFile(buf, filename=f"part_{idx}.jpg"),
-            caption=f"{idx}/{total} (ряд {(idx-1)//cols + 1}, кол {(idx-1)%cols + 1})"
-        )
-        await asyncio.sleep(0.35)
-
-    await message.answer("Готово. Выкладывай куски в историю по номерам.")
+    # --- АВТОВЫКЛАДЫВАНИЕ В ИСТОРИЮ (ЮЗЕРБОТ) ---
+    # В историях Телеграм лента идет снизу вверх, поэтому реверсим список кусков
+    reversed_pieces = list(reversed(pieces))
+    
+    try:
+        await user_client.start()
+        for idx, piece in reversed_pieces:
+            buf = image_to_bytes(piece)
+            # Загружаем фото в Телеграм (от лица юзербота)
+            uploaded = await user_client.upload_file(buf)
+            # Публикуем в историю
+            await user_client.send_file(
+                "me", 
+                uploaded, 
+                force_document=False,
+                caption=f"{idx}/{total}"
+            )
+            await asyncio.sleep(1.5)  # Задержка, чтобы Телеграм не выдал лимит
+        
+        await message.answer("Готово! Все куски автоматически выложены в твою историю 🎉")
+    except Exception as e:
+        logging.error(f"Ошибка юзербота: {e}")
+        await message.answer("Не удалось выложить в историю через твой аккаунт. Возможно, неверный API ID или сессия. Куски отправлены в чат.")
+        
+        # Если юзербот упал, кидаем куски просто в чат
+        for idx, piece in pieces:
+            buf = image_to_bytes(piece)
+            await message.answer_photo(
+                BufferedInputFile(buf, filename=f"part_{idx}.jpg"),
+                caption=f"{idx}/{total} (ряд {(idx-1)//cols + 1}, кол {(idx-1)%cols + 1})"
+            )
+            await asyncio.sleep(0.35)
 
 @dp.message()
 async def fallback(message: Message):
     await message.answer("Пришли фото — и я разрежу его на куски для историй.")
 
 async def main():
+    # Авторизация юзербота
+    if API_ID and API_HASH:
+        await user_client.start()
+    else:
+        logging.warning("API_ID или API_HASH не указаны. Юзербот (автоистории) работать не будет.")
+        
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
