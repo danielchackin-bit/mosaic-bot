@@ -4,33 +4,14 @@ import os
 import logging
 import aiohttp
 from PIL import Image, ImageDraw
-from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
-from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BusinessConnection
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.client.default import DefaultBotProperties
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 logging.basicConfig(level=logging.INFO)
-bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
-dp = Dispatcher(storage=MemoryStorage())
 
 # Хранилище для business_connection_id
 business_connections = {}
-
-class Cut(StatesGroup):
-    waiting_grid = State()
-
-def get_main_keyboard():
-    kb = [
-        [InlineKeyboardButton(text="Сетка 2x3 🧩", callback_data="grid_2x3"),
-         InlineKeyboardButton(text="Сетка 3x3 🧩", callback_data="grid_3x3")],
-        [InlineKeyboardButton(text="Сетка 4x4 🧩", callback_data="grid_4x4")]
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
     image = image.convert("RGB")
@@ -85,126 +66,157 @@ def image_to_bytes(img: Image.Image) -> bytes:
     img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
-async def send_story_via_api(image_bytes: bytes, business_conn_id: str, caption: str = ""):
+async def send_message(chat_id, text):
     async with aiohttp.ClientSession() as session:
-        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendStory"
-        
+        url = f"{API_URL}/sendMessage"
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        async with session.post(url, json=payload) as response:
+            return await response.json()
+
+async def send_photo(chat_id, image_bytes, caption=""):
+    async with aiohttp.ClientSession() as session:
+        url = f"{API_URL}/sendPhoto"
+        data = aiohttp.FormData()
+        data.add_field('chat_id', str(chat_id))
+        data.add_field('caption', caption)
+        data.add_field('photo', image_bytes, filename="part.jpg", content_type="image/jpeg")
+        async with session.post(url, data=data) as response:
+            return await response.json()
+
+async def send_story(business_conn_id, image_bytes, caption=""):
+    async with aiohttp.ClientSession() as session:
+        url = f"{API_URL}/sendStory"
         data = aiohttp.FormData()
         data.add_field('business_connection_id', business_conn_id)
         data.add_field('content', '{"type": "photo"}')
         data.add_field('caption', caption)
         data.add_field('active_period', '86400')
         data.add_field('photo', image_bytes, filename="story.jpg", content_type="image/jpeg")
-        
         async with session.post(url, data=data) as response:
-            res = await response.json()
-            if not res.get("ok"):
-                raise Exception(f"Telegram API error: {res}")
-            return res
+            return await response.json()
 
-# --- ЛОВИМ ПОДКЛЮЧЕНИЕ TELEGRAM BUSINESS ---
-@dp.business_connection()
-async def on_business_connection(connection: BusinessConnection):
-    # Сохраняем ID подключения
-    business_connections[connection.user.id] = connection.id
-    logging.info(f"Business connection ID: {connection.id} для пользователя {connection.user.id}")
-    
-    # Отправляем приветствие
-    await bot.send_message(
-        connection.user.id, 
-        "✅ <b>Бот успешно подключен к Telegram Business!</b>\n\n"
-        "Теперь я могу выкладывать истории за тебя. Просто пришли мне фото и выбери сетку! 🚀"
-    )
+async def get_updates(offset=None):
+    async with aiohttp.ClientSession() as session:
+        url = f"{API_URL}/getUpdates"
+        params = {"timeout": 30, "allowed_updates": ["message", "callback_query", "business_connection"]}
+        if offset:
+            params["offset"] = offset
+        async with session.get(url, params=params) as response:
+            return await response.json()
 
-@dp.message(Command("start"))
-async def cmd_start(message: Message):
-    await message.answer(
-        "🌟 <b>Привет! Я бот для мозаики в историях.</b>\n\n"
-        "1. Пришли мне фото 📸\n"
-        "2. Выбери сетку 🧩\n"
-        "3. Я выложу куски в твою историю 🎉\n\n"
-        "⚠️ <b>Важно:</b> Чтобы бот работал, убедись, что он подключен в настройках <b>Telegram Business</b>."
-    )
+async def handle_update(update):
+    # Обработка business_connection
+    if "business_connection" in update:
+        conn = update["business_connection"]
+        business_connections[conn["user"]["id"]] = conn["id"]
+        logging.info(f"Business connection ID: {conn['id']}")
+        await send_message(conn["user"]["id"], "✅ Бот подключен к Telegram Business! Теперь пришли фото.")
 
-@dp.message(F.photo)
-async def on_photo(message: Message, state: FSMContext):
-    if message.from_user.id not in business_connections:
-        await message.answer("⚠️ Бот не видит подключение к Business. Переподключи меня в настройках Telegram Business.")
-        return
+    # Обработка сообщений
+    if "message" in update:
+        msg = update["message"]
+        chat_id = msg["chat"]["id"]
+        text = msg.get("text", "")
+
+        if text == "/start":
+            await send_message(chat_id, "🌟 Привет! Пришли мне фото, и я выложу его в историю.")
         
-    photo = message.photo[-1]
-    file = await bot.get_file(photo.file_id)
-    file_bytes = await bot.download_file(file.file_path)
-    await state.update_data(image_bytes=file_bytes.read())
-    await state.set_state(Cut.waiting_grid)
-    
-    await message.answer(
-        "✅ <b>Фото получено!</b> Выбери сетку на клавиатуре ниже:",
-        reply_markup=get_main_keyboard()
-    )
-
-@dp.callback_query(F.data.startswith("grid_"))
-async def on_grid_button(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in business_connections:
-        await callback.answer("Сначала переподключи бота в Business.", show_alert=True)
-        return
-        
-    grid_str = callback.data.replace("grid_", "")
-    cols, rows = map(int, grid_str.split("x"))
-    
-    data = await state.get_data()
-    await state.clear()
-    
-    anim_msg = await callback.message.answer("✂️ <b>Режу картинку...</b>")
-    
-    if "image_bytes" not in data:
-        await anim_msg.edit_text("Сначала пришли мне фото!")
-        return
-
-    try:
-        img = Image.open(io.BytesIO(data["image_bytes"]))
-    except Exception:
-        await anim_msg.edit_text("Не смог открыть картинку, пришли ещё раз.")
-        return
-
-    pieces = cut_image(img, cols, rows, border=3)
-    total = len(pieces)
-    business_conn_id = business_connections[callback.from_user.id]
-
-    # Красивая анимация загрузки
-    await anim_msg.edit_text(f"🧩 <b>Нарезано {total} кусков!</b>\nНачинаю выкладывать в историю... 🚀")
-    await asyncio.sleep(1)
-
-    success = True
-    for i, (idx, piece) in enumerate(reversed(pieces)):
-        try:
-            story_piece = make_story_format(piece)
-            buf = image_to_bytes(story_piece)
-
-            await send_story_via_api(buf, business_conn_id, caption=f"{idx}/{total}")
+        if "photo" in msg:
+            # Берем последнее фото
+            photo = msg["photo"][-1]
+            file_id = photo["file_id"]
             
-            await callback.message.answer(f"✅ История {idx}/{total} выложена! 🎉")
-            await asyncio.sleep(1.5)
+            # Получаем путь к файлу
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{API_URL}/getFile?file_id={file_id}") as resp:
+                    file_info = await resp.json()
+                    file_path = file_info["result"]["file_path"]
             
-        except Exception as e:
-            error_text = str(e)
-            logging.error(f"Ошибка истории: {error_text}")
-            success = False
-            await anim_msg.edit_text(f"❌ <b>Ошибка:</b> <code>{error_text}</code>")
-            break
-    
-    if success:
-        await anim_msg.edit_text(
-            f"🎉 <b>Готово!</b> Все {total} историй выложены!\n"
-            f"✨ Зайди в свой профиль и посмотри на мозаику!"
-        )
-    else:
-        for idx, piece in pieces:
-            await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
-            await asyncio.sleep(0.35)
+            # Скачиваем фото
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"https://api.telegram.org/file/bot{BOT_TOKEN}/{file_path}") as resp:
+                    image_bytes = await resp.read()
+            
+            # Отправляем кнопки выбора сетки
+            keyboard = {
+                "inline_keyboard": [
+                    [{"text": "Сетка 2x3 🧩", "callback_data": "grid_2x3"},
+                     {"text": "Сетка 3x3 🧩", "callback_data": "grid_3x3"}],
+                    [{"text": "Сетка 4x4 🧩", "callback_data": "grid_4x4"}]
+                ]
+            }
+            
+            # Сохраняем фото в памяти (по chat_id)
+            business_connections[f"photo_{chat_id}"] = image_bytes
+            
+            async with aiohttp.ClientSession() as session:
+                url = f"{API_URL}/sendMessage"
+                payload = {
+                    "chat_id": chat_id,
+                    "text": "Фото получено! Выбери сетку:",
+                    "reply_markup": keyboard
+                }
+                await session.post(url, json=payload)
+
+    # Обработка нажатий на кнопки
+    if "callback_query" in update:
+        cb = update["callback_query"]
+        data = cb["data"]
+        chat_id = cb["message"]["chat"]["id"]
+        user_id = cb["from"]["id"]
+
+        if data.startswith("grid_"):
+            grid_str = data.replace("grid_", "")
+            cols, rows = map(int, grid_str.split("x"))
+            
+            image_bytes = business_connections.get(f"photo_{chat_id}")
+            if not image_bytes:
+                await send_message(chat_id, "Сначала пришли фото!")
+                return
+            
+            business_conn_id = business_connections.get(user_id)
+            if not business_conn_id:
+                await send_message(chat_id, "⚠️ Бот не видит подключение к Business. Переподключи меня в настройках.")
+                return
+            
+            img = Image.open(io.BytesIO(image_bytes))
+            pieces = cut_image(img, cols, rows, border=3)
+            total = len(pieces)
+            
+            await send_message(chat_id, f"🧩 Нарезано {total} кусков! Начинаю выкладывать в историю... 🚀")
+            
+            for i, (idx, piece) in enumerate(reversed(pieces)):
+                try:
+                    story_piece = make_story_format(piece)
+                    buf = image_to_bytes(story_piece)
+                    res = await send_story(business_conn_id, buf, caption=f"{idx}/{total}")
+                    
+                    if res.get("ok"):
+                        await send_message(chat_id, f"✅ История {idx}/{total} выложена! 🎉")
+                    else:
+                        await send_message(chat_id, f"❌ Ошибка: {res.get('description')}")
+                        break
+                    
+                    await asyncio.sleep(1.5)
+                except Exception as e:
+                    await send_message(chat_id, f"❌ Ошибка: {e}")
+                    break
+            
+            await send_message(chat_id, "🎉 Готово! Все истории выложены!")
 
 async def main():
-    await dp.start_polling(bot)
+    offset = None
+    logging.info("Бот запущен на чистом aiohttp!")
+    while True:
+        try:
+            updates = await get_updates(offset)
+            if updates.get("ok"):
+                for update in updates["result"]:
+                    await handle_update(update)
+                    offset = update["update_id"] + 1
+        except Exception as e:
+            logging.error(f"Ошибка в главном цикле: {e}")
+            await asyncio.sleep(1)
 
 if __name__ == "__main__":
     asyncio.run(main())
