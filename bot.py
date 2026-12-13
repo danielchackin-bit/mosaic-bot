@@ -12,6 +12,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from telethon import TelegramClient, functions
+from telethon.tl.types import InputMediaUploadedPhoto
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
@@ -67,11 +68,11 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
     return pieces
 
 def make_story_format(img: Image.Image) -> Image.Image:
-    """Превращает любой кусок в вертикальную картинку 1080x1920 (формат историй)"""
-    # Стандартный размер истории в Telegram
+    # Жестко задаем формат 1080x1920 (9:16)
     target_size = (1080, 1920)
     
-    # Масштабируем кусок, чтобы он влез по ширине
+    # Обрезаем оригинал по центру, чтобы заполнить пропорции 9:16, 
+    # если не хотим белые поля. Но лучше с полями.
     img_ratio = img.width / img.height
     target_ratio = target_size[0] / target_size[1]
     
@@ -83,18 +84,17 @@ def make_story_format(img: Image.Image) -> Image.Image:
         new_w = int(new_h * img_ratio)
         
     img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    
-    # Создаем белый фон 1080x1920 и вставляем картинку по центру
     story_img = Image.new("RGB", target_size, "white")
     left = (target_size[0] - new_w) // 2
     top = (target_size[1] - new_h) // 2
     story_img.paste(img, (left, top))
-    
     return story_img
 
 def image_to_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=95)
+    # Обязательно JPEG, иначе Telegram может отклонить
+    img.save(buf, format="JPEG", quality=95) 
+    buf.seek(0)
     return buf.getvalue()
 
 def generate_qr_code(url: str) -> bytes:
@@ -173,30 +173,47 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     global user_client
     if user_client and user_client.is_connected():
         reversed_pieces = list(reversed(pieces))
-        try:
-            for i, (idx, piece) in enumerate(reversed_pieces):
-                # Конвертируем кусок в формат истории (вертикальный)
+        success = True
+        
+        for i, (idx, piece) in enumerate(reversed_pieces):
+            try:
                 story_piece = make_story_format(piece)
                 buf = image_to_bytes(story_piece)
                 
-                uploaded = await user_client.upload_file(buf)
-                await user_client(functions.stories.SendStoryRequest(
-                    peer=await user_client.get_input_entity('me'),
-                    media=uploaded,
-                    privacy_rules=[] 
-                ))
+                # Метод 1: Пробуем нативный send_file со story=True
+                try:
+                    await user_client.send_file(
+                        'me', 
+                        buf, 
+                        caption="", 
+                        force_document=False, 
+                        story=True
+                    )
+                except Exception as e1:
+                    logging.warning(f"Метод 1 не сработал: {e1}. Пробую Метод 2...")
+                    # Метод 2: Через SendStoryRequest с явной оберткой
+                    uploaded = await user_client.upload_file(buf)
+                    media = InputMediaUploadedPhoto(file=uploaded)
+                    await user_client(functions.stories.SendStoryRequest(
+                        peer=await user_client.get_input_entity('me'),
+                        media=media,
+                        privacy_rules=[] 
+                    ))
                 
                 percent = int(((i + 1) / total) * 100)
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
                 await anim_msg.edit_text(bar)
                 
                 await asyncio.sleep(1.5)
-                
+            except Exception as e:
+                logging.error(f"Не удалось выложить кусок {idx}: {e}")
+                success = False
+                break # Прерываем цикл, если Телеграм жестко блочит
+        
+        if success:
             await anim_msg.edit_text("🎉 Готово! Куски выложены в твою историю!")
-            
-        except Exception as e:
-            logging.error(f"Ошибка юзербота: {e}")
-            await anim_msg.edit_text(f"❌ Ошибка выкладки: {e}\nОтправляю в чат.")
+        else:
+            await anim_msg.edit_text("❌ Телеграм отклонил выкладку в историю (возможно, лимит). Отправляю куски в чат...")
             for idx, piece in pieces:
                 await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
     else:
