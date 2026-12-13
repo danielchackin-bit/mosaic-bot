@@ -68,7 +68,6 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
     return pieces
 
 def make_story_format(img: Image.Image) -> Image.Image:
-    # Формат 9:16 (1080x1920)
     target_size = (1080, 1920)
     img_ratio = img.width / img.height
     target_ratio = target_size[0] / target_size[1]
@@ -177,7 +176,7 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 bio = io.BytesIO(buf)
                 bio.name = f"story_{idx}.jpg"
                 
-                # Пытаемся выложить в историю нативным методом
+                # Отправляем в историю
                 await user_client.send_file(
                     'me', 
                     bio, 
@@ -190,17 +189,24 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
                 await anim_msg.edit_text(bar)
                 
-                await asyncio.sleep(2.5) # Задержка от спама
+                await asyncio.sleep(2.5)
                 
             except Exception as e:
-                logging.error(f"Не удалось выложить кусок {idx}: {e}")
+                error_text = str(e)
+                logging.error(f"Ошибка истории: {error_text}")
                 success = False
+                
+                # --- ВЫВОД ОШИБКИ В ЧАТ ---
+                await anim_msg.edit_text(
+                    f"❌ <b>Ошибка выкладки в историю!</b>\n\n"
+                    f"<b>Текст ошибки от Telegram:</b> <code>{error_text}</code>\n\n"
+                    f"Отправляю куски в чат..."
+                )
                 break
         
         if success:
             await anim_msg.edit_text("🎉 Готово! Куски выложены в твою историю!")
         else:
-            await anim_msg.edit_text("❌ Телеграм отклонил выкладку в историю. Отправляю куски в чат...")
             for idx, piece in pieces:
                 await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
                 await asyncio.sleep(0.35)
