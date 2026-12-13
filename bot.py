@@ -13,13 +13,16 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID", 0))
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
 
+# Хранилище для ID пользователя и business_connection_id
+user_data = {}
+
 class Cut(StatesGroup):
+    waiting_id = State()
     waiting_grid = State()
 
 def get_main_keyboard():
@@ -84,12 +87,12 @@ def image_to_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 # --- Функция для отправки истории через сырой API Telegram ---
-async def send_story_via_api(image_bytes: bytes, caption: str = ""):
+async def send_story_via_api(image_bytes: bytes, business_conn_id: str, caption: str = ""):
     async with aiohttp.ClientSession() as session:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendStory"
         
         data = aiohttp.FormData()
-        data.add_field('business_connection_id', OWNER_ID)  # ID твоего аккаунта
+        data.add_field('business_connection_id', business_conn_id)
         data.add_field('content', '{"type": "photo"}')
         data.add_field('caption', caption)
         data.add_field('active_period', '86400')
@@ -103,20 +106,31 @@ async def send_story_via_api(image_bytes: bytes, caption: str = ""):
 
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
-    if message.from_user.id != OWNER_ID:
-        return
     await message.answer(
         "Привет! Я режу картинки и выкладываю их в твою историю.\n\n"
-        "1. Пришли мне фото\n"
-        "2. Нажми кнопку с нужной сеткой\n"
-        "3. Я выложу куски в твою историю.",
-        reply_markup=get_main_keyboard()
+        "Для начала работы напиши свой Telegram ID (узнать можно у @userinfobot):"
     )
+    await dp.fsm.get_context(bot, chat_id=message.chat.id, user_id=message.from_user.id).set_state(Cut.waiting_id)
+
+@dp.message(Cut.waiting_id)
+async def process_id(message: Message, state: FSMContext):
+    try:
+        user_id = int(message.text.strip())
+        user_data[message.from_user.id] = {"owner_id": user_id, "business_conn_id": str(user_id)}
+        await state.clear()
+        await message.answer(
+            "✅ ID сохранен! Теперь пришли мне фото, и я выложу его в твою историю.",
+            reply_markup=get_main_keyboard()
+        )
+    except ValueError:
+        await message.answer("Пожалуйста, введи числовой ID.")
 
 @dp.message(F.photo)
 async def on_photo(message: Message, state: FSMContext):
-    if message.from_user.id != OWNER_ID:
+    if message.from_user.id not in user_data:
+        await message.answer("Сначала напиши /start и укажи свой ID.")
         return
+    
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
@@ -130,8 +144,10 @@ async def on_photo(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("grid_"))
 async def on_grid_button(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id != OWNER_ID:
+    if callback.from_user.id not in user_data:
+        await callback.answer("Сначала напиши /start", show_alert=True)
         return
+        
     grid_str = callback.data.replace("grid_", "")
     cols, rows = map(int, grid_str.split("x"))
     
@@ -152,6 +168,9 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
 
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
+    
+    owner_data = user_data[callback.from_user.id]
+    business_conn_id = owner_data["business_conn_id"]
 
     await anim_msg.edit_text(f"Нарезано {total} кусков! Начинаю выкладывать в историю...")
 
@@ -161,7 +180,7 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
             story_piece = make_story_format(piece)
             buf = image_to_bytes(story_piece)
 
-            await send_story_via_api(buf, caption=f"{idx}/{total}")
+            await send_story_via_api(buf, business_conn_id, caption=f"{idx}/{total}")
             
             await callback.message.answer(f"✅ История {idx}/{total} выложена!")
             await asyncio.sleep(1.0)
