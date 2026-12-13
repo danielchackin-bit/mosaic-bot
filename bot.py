@@ -68,11 +68,8 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
     return pieces
 
 def make_story_format(img: Image.Image) -> Image.Image:
-    # Жестко задаем формат 1080x1920 (9:16)
+    # Формат 9:16 (1080x1920)
     target_size = (1080, 1920)
-    
-    # Обрезаем оригинал по центру, чтобы заполнить пропорции 9:16, 
-    # если не хотим белые поля. Но лучше с полями.
     img_ratio = img.width / img.height
     target_ratio = target_size[0] / target_size[1]
     
@@ -92,9 +89,7 @@ def make_story_format(img: Image.Image) -> Image.Image:
 
 def image_to_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
-    # Обязательно JPEG, иначе Telegram может отклонить
-    img.save(buf, format="JPEG", quality=95) 
-    buf.seek(0)
+    img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
 def generate_qr_code(url: str) -> bytes:
@@ -179,43 +174,36 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
             try:
                 story_piece = make_story_format(piece)
                 buf = image_to_bytes(story_piece)
+                bio = io.BytesIO(buf)
+                bio.name = f"story_{idx}.jpg"
                 
-                # Метод 1: Пробуем нативный send_file со story=True
-                try:
-                    await user_client.send_file(
-                        'me', 
-                        buf, 
-                        caption="", 
-                        force_document=False, 
-                        story=True
-                    )
-                except Exception as e1:
-                    logging.warning(f"Метод 1 не сработал: {e1}. Пробую Метод 2...")
-                    # Метод 2: Через SendStoryRequest с явной оберткой
-                    uploaded = await user_client.upload_file(buf)
-                    media = InputMediaUploadedPhoto(file=uploaded)
-                    await user_client(functions.stories.SendStoryRequest(
-                        peer=await user_client.get_input_entity('me'),
-                        media=media,
-                        privacy_rules=[] 
-                    ))
+                # Пытаемся выложить в историю нативным методом
+                await user_client.send_file(
+                    'me', 
+                    bio, 
+                    caption="", 
+                    force_document=False, 
+                    story=True
+                )
                 
                 percent = int(((i + 1) / total) * 100)
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
                 await anim_msg.edit_text(bar)
                 
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(2.5) # Задержка от спама
+                
             except Exception as e:
                 logging.error(f"Не удалось выложить кусок {idx}: {e}")
                 success = False
-                break # Прерываем цикл, если Телеграм жестко блочит
+                break
         
         if success:
             await anim_msg.edit_text("🎉 Готово! Куски выложены в твою историю!")
         else:
-            await anim_msg.edit_text("❌ Телеграм отклонил выкладку в историю (возможно, лимит). Отправляю куски в чат...")
+            await anim_msg.edit_text("❌ Телеграм отклонил выкладку в историю. Отправляю куски в чат...")
             for idx, piece in pieces:
                 await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
+                await asyncio.sleep(0.35)
     else:
         await anim_msg.edit_text("Юзербот не настроен. Отправляю куски в чат...")
         for idx, piece in pieces:
