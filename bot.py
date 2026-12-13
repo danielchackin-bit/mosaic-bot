@@ -176,14 +176,18 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 bio = io.BytesIO(buf)
                 bio.name = f"story_{idx}.jpg"
                 
-                # Отправляем в историю
-                await user_client.send_file(
-                    'me', 
-                    bio, 
-                    caption="", 
-                    force_document=False, 
-                    story=True
-                )
+                # 1. Загружаем файл в Телеграм
+                uploaded = await user_client.upload_file(bio)
+                
+                # 2. Оборачиваем в медиа-фото
+                media = InputMediaUploadedPhoto(file=uploaded)
+                
+                # 3. Отправляем в историю
+                await user_client(functions.stories.SendStoryRequest(
+                    peer=await user_client.get_input_entity('me'),
+                    media=media,
+                    privacy_rules=[] 
+                ))
                 
                 percent = int(((i + 1) / total) * 100)
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
@@ -196,7 +200,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 logging.error(f"Ошибка истории: {error_text}")
                 success = False
                 
-                # --- ВЫВОД ОШИБКИ В ЧАТ ---
                 await anim_msg.edit_text(
                     f"❌ <b>Ошибка выкладки в историю!</b>\n\n"
                     f"<b>Текст ошибки от Telegram:</b> <code>{error_text}</code>\n\n"
