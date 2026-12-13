@@ -221,6 +221,9 @@ async def setup_userbot(callback: CallbackQuery, state: FSMContext):
         return
     
     if not user_app:
+        session_file = "user_session.session"
+        if os.path.exists(session_file):
+            os.remove(session_file)
         user_app = Client("user_session", api_id=API_ID, api_hash=API_HASH)
     
     try:
