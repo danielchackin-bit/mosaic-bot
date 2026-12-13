@@ -5,29 +5,38 @@ import logging
 from PIL import Image, ImageDraw
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, BufferedInputFile
+from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
-from telethon import TelegramClient
+from telethon import TelegramClient, functions
 
-# --- НАСТРОЙКИ ---
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-API_ID = int(os.getenv("API_ID", 0))         # Получи на my.telegram.org
-API_HASH = os.getenv("API_HASH", "")         # Получи на my.telegram.org
-# ----------------
+BOT_TOKEN = os.getenv("BOT_TOKEN", "ВСТАВЬ_СЮДА_ТОКЕН")
+API_ID = int(os.getenv("API_ID", 0))
+API_HASH = os.getenv("API_HASH", "")
 
 logging.basicConfig(level=logging.INFO)
-
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Клиент для работы от твоего лица (Юзербот)
-user_client = TelegramClient('user_session', API_ID, API_HASH)
+# Клиент юзербота (создается при настройке)
+user_client = None
 
 class Cut(StatesGroup):
     waiting_grid = State()
+    waiting_auth_phone = State()
+    waiting_auth_code = State()
+    waiting_auth_password = State()
+
+def get_main_keyboard():
+    kb = [
+        [InlineKeyboardButton(text="Сетка 2x3", callback_data="grid_2x3"),
+         InlineKeyboardButton(text="Сетка 3x3", callback_data="grid_3x3")],
+        [InlineKeyboardButton(text="Сетка 4x4", callback_data="grid_4x4")],
+        [InlineKeyboardButton(text="Настроить автовыкладку в историю", callback_data="setup_userbot")]
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=kb)
 
 def parse_grid(text: str):
     text = text.lower().replace("х", "x").replace(" ", "x").strip()
@@ -73,14 +82,16 @@ def image_to_bytes(img: Image.Image) -> bytes:
     img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
+# --- Обработчики ---
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет! Я режу картинки для мозаики в историях.\n\n"
+        "Привет! Я режу картинки для мозаики.\n\n"
         "1. Пришли мне фото\n"
-        "2. Выбери сетку (например, 4x4)\n"
-        "3. Отправлю куски в правильном порядке\n\n"
-        "Выкладывай в историю по номерам."
+        "2. Нажми кнопку с нужной сеткой\n"
+        "3. Я либо выложу их в твою историю (если настроен юзербот), либо отправлю в чат.",
+        reply_markup=get_main_keyboard()
     )
 
 @dp.message(F.photo)
@@ -90,78 +101,131 @@ async def on_photo(message: Message, state: FSMContext):
     file_bytes = await bot.download_file(file.file_path)
     await state.update_data(image_bytes=file_bytes.read())
     await state.set_state(Cut.waiting_grid)
+    
     await message.answer(
-        "Сколько колонок и строк? Напиши например:\n"
-        "4x4 (16 частей)\n"
-        "3x4 (12 частей)"
+        "Фото получено! Выбери сетку на клавиатуре ниже:",
+        reply_markup=get_main_keyboard()
     )
 
-@dp.message(Cut.waiting_grid)
-async def on_grid(message: Message, state: FSMContext):
-    grid = parse_grid(message.text or "")
-    if not grid:
-        await message.answer("Не понял. Напиши например 4x4.")
-        return
-
-    cols, rows = grid
+@dp.callback_query(F.data.startswith("grid_"))
+async def on_grid_button(callback: CallbackQuery, state: FSMContext):
+    grid_str = callback.data.replace("grid_", "")
+    cols, rows = map(int, grid_str.split("x"))
+    
     data = await state.get_data()
     await state.clear()
+    await callback.message.edit_text(f"Режу на {cols}×{rows}...")
+
+    if "image_bytes" not in data:
+        await callback.message.answer("Сначала пришли мне фото!")
+        return
 
     try:
         img = Image.open(io.BytesIO(data["image_bytes"]))
     except Exception:
-        await message.answer("Не смог открыть картинку, пришли ещё раз.")
+        await callback.message.answer("Не смог открыть картинку, пришли ещё раз.")
         return
 
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
 
-    await message.answer(f"Режу на {cols}×{rows} = {total} кусков.\nВыкладывай по порядку: 1 → {total}.")
-
-    # --- АВТОВЫКЛАДЫВАНИЕ В ИСТОРИЮ (ЮЗЕРБОТ) ---
-    # В историях Телеграм лента идет снизу вверх, поэтому реверсим список кусков
-    reversed_pieces = list(reversed(pieces))
-    
-    try:
-        await user_client.start()
-        for idx, piece in reversed_pieces:
-            buf = image_to_bytes(piece)
-            # Загружаем фото в Телеграм (от лица юзербота)
-            uploaded = await user_client.upload_file(buf)
-            # Публикуем в историю
-            await user_client.send_file(
-                "me", 
-                uploaded, 
-                force_document=False,
-                caption=f"{idx}/{total}"
-            )
-            await asyncio.sleep(1.5)  # Задержка, чтобы Телеграм не выдал лимит
-        
-        await message.answer("Готово! Все куски автоматически выложены в твою историю 🎉")
-    except Exception as e:
-        logging.error(f"Ошибка юзербота: {e}")
-        await message.answer("Не удалось выложить в историю через твой аккаунт. Возможно, неверный API ID или сессия. Куски отправлены в чат.")
-        
-        # Если юзербот упал, кидаем куски просто в чат
+    # Если настроен юзербот - выкладываем
+    global user_client
+    if user_client and user_client.is_connected():
+        await callback.message.answer("Выкладываю в твою историю через аккаунт...")
+        reversed_pieces = list(reversed(pieces)) # Реверсим для историй
+        try:
+            for idx, piece in reversed_pieces:
+                buf = image_to_bytes(piece)
+                uploaded = await user_client.upload_file(buf)
+                await user_client(functions.stories.SendStoryRequest(
+                    peer=await user_client.get_input_entity('me'),
+                    media=uploaded,
+                    privacy_rules=[functions.stories.InputPrivacyRule(value='all')]
+                ))
+                await asyncio.sleep(1.5)
+            await callback.message.answer("Готово! Куски выложены в историю 🎉")
+        except Exception as e:
+            logging.error(f"Ошибка юзербота: {e}")
+            await callback.message.answer(f"Ошибка выкладки: {e}\nОтправляю в чат.")
+            for idx, piece in pieces:
+                await callback.message.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
+    else:
+        await callback.message.answer("Юзербот не настроен. Отправляю куски в чат (выкладывай вручную по номерам).")
         for idx, piece in pieces:
-            buf = image_to_bytes(piece)
-            await message.answer_photo(
-                BufferedInputFile(buf, filename=f"part_{idx}.jpg"),
+            await callback.message.answer_photo(
+                BufferedInputFile(image_to_bytes(piece), filename=f"part_{idx}.jpg"),
                 caption=f"{idx}/{total} (ряд {(idx-1)//cols + 1}, кол {(idx-1)%cols + 1})"
             )
             await asyncio.sleep(0.35)
 
-@dp.message()
-async def fallback(message: Message):
-    await message.answer("Пришли фото — и я разрежу его на куски для историй.")
+# --- Настройка Юзербота ---
+
+@dp.callback_query(F.data == "setup_userbot")
+async def setup_userbot(callback: CallbackQuery, state: FSMContext):
+    global API_ID, API_HASH
+    if not API_ID or not API_HASH:
+        await callback.message.answer(
+            "⚠️ Ошибка: Владелец бота не указал API_ID и API_HASH в настройках.\n"
+            "Зайди на my.telegram.org, создай приложение и добавь переменные окружения API_ID и API_HASH."
+        )
+        return
+    
+    await state.set_state(Cut.waiting_auth_phone)
+    await callback.message.answer("Введи свой номер телефона в формате +79991234567:")
+
+@dp.message(Cut.waiting_auth_phone)
+async def process_phone(message: Message, state: FSMContext):
+    global user_client, API_ID, API_HASH
+    phone = message.text.strip()
+    
+    # Создаем клиент, если его нет
+    if not user_client:
+        user_client = TelegramClient('user_session', API_ID, API_HASH)
+    
+    await user_client.connect()
+    try:
+        sent_code = await user_client.send_code_request(phone)
+        await state.update_data(phone=phone, phone_code_hash=sent_code.phone_code_hash)
+        await state.set_state(Cut.waiting_auth_code)
+        await message.answer("Введи код из Telegram (СМС или сообщение):")
+    except Exception as e:
+        await message.answer(f"Ошибка: {e}\nПроверь номер.")
+        await state.clear()
+
+@dp.message(Cut.waiting_auth_code)
+async def process_code(message: Message, state: FSMContext):
+    global user_client
+    code = message.text.strip()
+    data = await state.get_data()
+    phone = data['phone']
+    phone_code_hash = data['phone_code_hash']
+
+    try:
+        await user_client.sign_in(phone, code, phone_code_hash=phone_code_hash)
+        await message.answer("✅ Успешно! Твой аккаунт подключен. Теперь картинки будут сами выкладываться в историю.")
+        await state.clear()
+    except Exception as e:
+        if "SessionPasswordNeeded" in str(e):
+            await state.set_state(Cut.waiting_auth_password)
+            await message.answer("У тебя включена двухфакторная аутентификация. Введи пароль:")
+        else:
+            await message.answer(f"Ошибка входа: {e}")
+            await state.clear()
+
+@dp.message(Cut.waiting_auth_password)
+async def process_password(message: Message, state: FSMContext):
+    global user_client
+    password = message.text.strip()
+    try:
+        await user_client.sign_in(password=password)
+        await message.answer("✅ Успешно! Твой аккаунт подключен. Теперь картинки будут сами выкладываться в историю.")
+        await state.clear()
+    except Exception as e:
+        await message.answer(f"Ошибка: {e}")
+        await state.clear()
 
 async def main():
-    # Авторизация юзербота
-    if API_ID and API_HASH:
-        await user_client.start()
-    else:
-        logging.warning("API_ID или API_HASH не указаны. Юзербот (автоистории) работать не будет.")
-        
     await dp.start_polling(bot)
 
 if __name__ == "__main__":
