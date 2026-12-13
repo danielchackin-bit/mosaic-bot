@@ -66,6 +66,32 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
             idx += 1
     return pieces
 
+def make_story_format(img: Image.Image) -> Image.Image:
+    """Превращает любой кусок в вертикальную картинку 1080x1920 (формат историй)"""
+    # Стандартный размер истории в Telegram
+    target_size = (1080, 1920)
+    
+    # Масштабируем кусок, чтобы он влез по ширине
+    img_ratio = img.width / img.height
+    target_ratio = target_size[0] / target_size[1]
+    
+    if img_ratio > target_ratio:
+        new_w = target_size[0]
+        new_h = int(new_w / img_ratio)
+    else:
+        new_h = target_size[1]
+        new_w = int(new_h * img_ratio)
+        
+    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    
+    # Создаем белый фон 1080x1920 и вставляем картинку по центру
+    story_img = Image.new("RGB", target_size, "white")
+    left = (target_size[0] - new_w) // 2
+    top = (target_size[1] - new_h) // 2
+    story_img.paste(img, (left, top))
+    
+    return story_img
+
 def image_to_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=95)
@@ -149,12 +175,15 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
         reversed_pieces = list(reversed(pieces))
         try:
             for i, (idx, piece) in enumerate(reversed_pieces):
-                buf = image_to_bytes(piece)
+                # Конвертируем кусок в формат истории (вертикальный)
+                story_piece = make_story_format(piece)
+                buf = image_to_bytes(story_piece)
+                
                 uploaded = await user_client.upload_file(buf)
                 await user_client(functions.stories.SendStoryRequest(
                     peer=await user_client.get_input_entity('me'),
                     media=uploaded,
-                    privacy_rules=[]  # Пустой список - настройки по умолчанию
+                    privacy_rules=[] 
                 ))
                 
                 percent = int(((i + 1) / total) * 100)
