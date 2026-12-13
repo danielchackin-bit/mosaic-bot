@@ -110,7 +110,7 @@ async def animate_progress(message: Message, total: int, prefix: str, done_callb
             await message.edit_text(bar)
         except Exception:
             pass
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.1) # Ускорено
     await done_callback()
 
 @dp.message(Command("start"))
@@ -176,29 +176,26 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 bio = io.BytesIO(buf)
                 bio.name = f"story_{idx}.jpg"
                 
-                uploaded = await user_client.upload_file(bio)
-                media = InputMediaUploadedPhoto(file=uploaded)
-                
-                # Добавлены параметры period и pinned
-                await user_client(functions.stories.SendStoryRequest(
-                    peer=await user_client.get_input_entity('me'),
-                    media=media,
-                    privacy_rules=[],
-                    period=86400,  # 24 часа
-                    pinned=False
-                ))
+                # Используем нативный метод, задержку уменьшили до 1 сек
+                await user_client.send_file(
+                    'me', 
+                    bio, 
+                    force_document=False, 
+                    story=True,
+                    ttl=86400
+                )
                 
                 percent = int(((i + 1) / total) * 100)
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
                 await anim_msg.edit_text(bar)
                 
-                await asyncio.sleep(2.5)
+                await asyncio.sleep(1.0) # Ускорено до 1 секунды
                 
             except Exception as e:
                 error_text = str(e)
                 logging.error(f"Ошибка истории: {error_text}")
                 success = False
-                await anim_msg.edit_text(f"❌ Ошибка: <code>{error_text}</code>")
+                await anim_msg.edit_text(f"❌ Ошибка Telegram: <code>{error_text}</code>")
                 break
         
         if success:
