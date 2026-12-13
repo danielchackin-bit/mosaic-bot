@@ -1,4 +1,5 @@
 aiogram==3.13.1
 pillow==10.4.0
-telethon
+pyrogram==2.0.106
+tgcrypto==1.2.5
 qrcode
