@@ -153,7 +153,8 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 uploaded = await user_client.upload_file(buf)
                 await user_client(functions.stories.SendStoryRequest(
                     peer=await user_client.get_input_entity('me'),
-                    media=uploaded
+                    media=uploaded,
+                    privacy_rules=[]  # Пустой список - настройки по умолчанию
                 ))
                 
                 percent = int(((i + 1) / total) * 100)
