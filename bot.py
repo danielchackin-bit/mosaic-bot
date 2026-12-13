@@ -13,8 +13,8 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 
 from pyrogram import Client
-from pyrogram.raw.functions.auth import ExportLoginToken, ImportLoginToken
-from pyrogram.raw.types import UpdateLoginToken, LoginTokenSuccess
+from pyrogram.raw.functions.auth import ExportLoginToken
+from pyrogram.raw.types.auth import LoginTokenSuccess
 from pyrogram.errors import SessionPasswordNeeded
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
@@ -213,8 +213,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
         
         await anim_msg.edit_text("Готово! Выкладывай куски в историю по номерам.")
 
-# --- Вход по QR ---
-
 @dp.callback_query(F.data == "setup_userbot")
 async def setup_userbot(callback: CallbackQuery, state: FSMContext):
     global user_app, API_ID, API_HASH
@@ -231,7 +229,6 @@ async def setup_userbot(callback: CallbackQuery, state: FSMContext):
             await callback.message.answer("✅ Ты уже авторизован в аккаунте! Можно выкладывать истории.")
             return
             
-        # Генерируем QR-код через сырой API Pyrogram
         res = await user_app.invoke(ExportLoginToken(api_id=API_ID, api_hash=API_HASH, except_ids=[]))
         
         if isinstance(res, LoginTokenSuccess):
@@ -250,7 +247,6 @@ async def setup_userbot(callback: CallbackQuery, state: FSMContext):
         
         await state.set_state(Cut.waiting_qr)
         
-        # Ждем сканирования QR в фоне
         async def wait_for_qr():
             for _ in range(30):
                 await asyncio.sleep(1)
