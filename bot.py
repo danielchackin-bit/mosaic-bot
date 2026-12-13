@@ -13,6 +13,9 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 
 from pyrogram import Client
+from pyrogram.raw.functions.auth import ExportLoginToken, ImportLoginToken
+from pyrogram.raw.types import UpdateLoginToken, LoginTokenSuccess
+from pyrogram.errors import SessionPasswordNeeded
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
@@ -26,15 +29,15 @@ user_app = None
 
 class Cut(StatesGroup):
     waiting_grid = State()
-    waiting_phone_pyro = State()
-    waiting_code_pyro = State()
+    waiting_qr = State()
+    waiting_password = State()
 
 def get_main_keyboard():
     kb = [
         [InlineKeyboardButton(text="Сетка 2x3", callback_data="grid_2x3"),
          InlineKeyboardButton(text="Сетка 3x3", callback_data="grid_3x3")],
         [InlineKeyboardButton(text="Сетка 4x4", callback_data="grid_4x4")],
-        [InlineKeyboardButton(text="Войти в аккаунт (Pyrogram)", callback_data="setup_userbot")]
+        [InlineKeyboardButton(text="Войти в аккаунт (QR)", callback_data="setup_userbot")]
     ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -91,6 +94,15 @@ def image_to_bytes(img: Image.Image) -> bytes:
     img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
+def generate_qr_code(url: str) -> bytes:
+    qr = qrcode.QRCode(box_size=10, border=4)
+    qr.add_data(url)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
 async def animate_progress(message: Message, total: int, prefix: str, done_callback):
     steps = 10
     for i in range(steps + 1):
@@ -110,7 +122,7 @@ async def cmd_start(message: Message):
         "Привет! Я режу картинки для мозаики.\n\n"
         "1. Пришли мне фото\n"
         "2. Нажми кнопку с нужной сеткой\n"
-        "3. Для автовыкладки в историю - нажми 'Войти в аккаунт'.",
+        "3. Для автовыкладки в историю - нажми 'Войти в аккаунт (QR)'.",
         reply_markup=get_main_keyboard()
     )
 
@@ -169,7 +181,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 
                 await user_app.send_story(chat_id="me", media=bio)
                 
-                # Уведомление после каждой истории
                 await callback.message.answer(f"✅ История {idx}/{total} выложена!")
                 
                 percent = int(((i + 1) / total) * 100)
@@ -202,6 +213,8 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
         
         await anim_msg.edit_text("Готово! Выкладывай куски в историю по номерам.")
 
+# --- Вход по QR ---
+
 @dp.callback_query(F.data == "setup_userbot")
 async def setup_userbot(callback: CallbackQuery, state: FSMContext):
     global user_app, API_ID, API_HASH
@@ -210,39 +223,65 @@ async def setup_userbot(callback: CallbackQuery, state: FSMContext):
         return
     
     if not user_app:
-        # Файл сессии будет сохраняться в папке с ботом
         user_app = Client("user_session", api_id=API_ID, api_hash=API_HASH)
     
-    await callback.message.answer("Введи свой номер телефона в формате +79991234567:")
-    await state.set_state(Cut.waiting_phone_pyro)
-
-@dp.message(Cut.waiting_phone_pyro)
-async def process_phone_pyro(message: Message, state: FSMContext):
-    global user_app
-    phone = message.text.strip()
     try:
-        sent_code = await user_app.send_code(phone)
-        await state.update_data(phone=phone, phone_code_hash=sent_code.phone_code_hash)
-        await message.answer("✅ Код отправлен. Введи его сюда (без пробелов):")
-        await state.set_state(Cut.waiting_code_pyro)
+        await user_app.connect()
+        if await user_app.get_me():
+            await callback.message.answer("✅ Ты уже авторизован в аккаунте! Можно выкладывать истории.")
+            return
+            
+        # Генерируем QR-код через сырой API Pyrogram
+        res = await user_app.invoke(ExportLoginToken(api_id=API_ID, api_hash=API_HASH, except_ids=[]))
+        
+        if isinstance(res, LoginTokenSuccess):
+            await user_app.sign_in(res)
+            await callback.message.answer("✅ Авторизован без QR (сессия восстановлена).")
+            return
+            
+        token = res.token
+        url = f"tg://login?token={token.hex()}"
+        qr_bytes = generate_qr_code(url)
+        
+        await callback.message.answer_photo(
+            BufferedInputFile(qr_bytes, filename="qr.png"),
+            caption="Отсканируй этот QR-код в Telegram:\nНастройки -> Устройства -> Подключить устройство.\n\n⚠️ Код действует 30 секунд!"
+        )
+        
+        await state.set_state(Cut.waiting_qr)
+        
+        # Ждем сканирования QR в фоне
+        async def wait_for_qr():
+            for _ in range(30):
+                await asyncio.sleep(1)
+                try:
+                    res = await user_app.invoke(ExportLoginToken(api_id=API_ID, api_hash=API_HASH, except_ids=[]))
+                    if isinstance(res, LoginTokenSuccess):
+                        await user_app.sign_in(res)
+                        await callback.message.answer("✅ Успешно! Твой аккаунт подключен по QR-коду.")
+                        return
+                except Exception:
+                    pass
+            await callback.message.answer("❌ Время ожидания QR-кода вышло. Попробуй снова.")
+        
+        asyncio.create_task(wait_for_qr())
+        
+    except SessionPasswordNeeded:
+        await callback.message.answer("У тебя включен 2FA. Введи пароль от аккаунта:")
+        await state.set_state(Cut.waiting_password)
     except Exception as e:
-        await message.answer(f"Ошибка: {e}\nПроверь номер.")
-        await state.clear()
+        await callback.message.answer(f"Ошибка: {e}")
 
-@dp.message(Cut.waiting_code_pyro)
-async def process_code_pyro(message: Message, state: FSMContext):
+@dp.message(Cut.waiting_password)
+async def process_password(message: Message, state: FSMContext):
     global user_app
-    code = message.text.strip().replace(" ", "")
-    data = await state.get_data()
-    phone = data.get('phone')
-    phone_code_hash = data.get('phone_code_hash')
-    
+    password = message.text.strip()
     try:
-        await user_app.sign_in(phone_number=phone, phone_code_hash=phone_code_hash, phone_code=code)
-        await message.answer("✅ Успешно! Твой аккаунт подключен. Теперь картинки будут сами выкладываться в историю.")
+        await user_app.check_password(password)
+        await message.answer("✅ Успешно! Твой аккаунт подключен.")
         await state.clear()
     except Exception as e:
-        await message.answer(f"❌ Ошибка входа: {e}")
+        await message.answer(f"❌ Ошибка: {e}")
         await state.clear()
 
 async def main():
