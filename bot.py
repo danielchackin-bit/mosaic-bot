@@ -12,7 +12,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from telethon import TelegramClient, functions
-from telethon.tl.types import InputPrivacyRule
+from telethon.tl import types
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
@@ -81,21 +81,17 @@ def generate_qr_code(url: str) -> bytes:
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-# --- Функция для красивой анимации прогресса ---
 async def animate_progress(message: Message, total: int, prefix: str, done_callback):
     steps = 10
     for i in range(steps + 1):
         filled = "▓" * i
         empty = "░" * (steps - i)
         bar = f"{prefix} [{filled}{empty}] {i * 10}%"
-        
         try:
             await message.edit_text(bar)
         except Exception:
-            pass # Игнорируем ошибку, если текст не изменился
-            
+            pass
         await asyncio.sleep(0.15)
-    
     await done_callback()
 
 @dp.message(Command("start"))
@@ -129,7 +125,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     
-    # Создаем сообщение для анимации
     anim_msg = await callback.message.answer("Подготовка...")
     
     if "image_bytes" not in data:
@@ -145,7 +140,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
 
-    # Анимация "Режем"
     async def after_cut():
         await anim_msg.edit_text(f"Нарезано {total} кусков! Начинаю выкладку...")
 
@@ -161,15 +155,14 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 await user_client(functions.stories.SendStoryRequest(
                     peer=await user_client.get_input_entity('me'),
                     media=uploaded,
-                    privacy_rules=[InputPrivacyRule(value='all')]
+                    privacy_rules=[types.InputPrivacyRuleAll()]
                 ))
                 
-                # Анимация процесса выкладки
                 percent = int(((i + 1) / total) * 100)
                 bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
                 await anim_msg.edit_text(bar)
                 
-                await asyncio.sleep(1.5) # Задержка для Телеграма
+                await asyncio.sleep(1.5)
                 
             await anim_msg.edit_text("🎉 Готово! Куски выложены в твою историю!")
             
@@ -188,8 +181,6 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
             await asyncio.sleep(0.35)
         
         await anim_msg.edit_text("Готово! Выкладывай куски в историю по номерам.")
-
-# --- Настройка Юзербота через QR ---
 
 @dp.callback_query(F.data == "setup_userbot")
 async def setup_userbot(callback: CallbackQuery, state: FSMContext):
