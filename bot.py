@@ -12,6 +12,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from telethon import TelegramClient, functions
+from telethon.tl.types import InputPrivacyRule
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
@@ -80,6 +81,23 @@ def generate_qr_code(url: str) -> bytes:
     img.save(buf, format="PNG")
     return buf.getvalue()
 
+# --- Функция для красивой анимации прогресса ---
+async def animate_progress(message: Message, total: int, prefix: str, done_callback):
+    steps = 10
+    for i in range(steps + 1):
+        filled = "▓" * i
+        empty = "░" * (steps - i)
+        bar = f"{prefix} [{filled}{empty}] {i * 10}%"
+        
+        try:
+            await message.edit_text(bar)
+        except Exception:
+            pass # Игнорируем ошибку, если текст не изменился
+            
+        await asyncio.sleep(0.15)
+    
+    await done_callback()
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
@@ -110,49 +128,66 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     
     data = await state.get_data()
     await state.clear()
-    await callback.message.edit_text(f"Режу на {cols}×{rows}...")
-
+    
+    # Создаем сообщение для анимации
+    anim_msg = await callback.message.answer("Подготовка...")
+    
     if "image_bytes" not in data:
-        await callback.message.answer("Сначала пришли мне фото!")
+        await anim_msg.edit_text("Сначала пришли мне фото!")
         return
 
     try:
         img = Image.open(io.BytesIO(data["image_bytes"]))
     except Exception:
-        await callback.message.answer("Не смог открыть картинку, пришли ещё раз.")
+        await anim_msg.edit_text("Не смог открыть картинку, пришли ещё раз.")
         return
 
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
 
+    # Анимация "Режем"
+    async def after_cut():
+        await anim_msg.edit_text(f"Нарезано {total} кусков! Начинаю выкладку...")
+
+    await animate_progress(anim_msg, 100, "✂️ Режу картинку", after_cut)
+
     global user_client
     if user_client and user_client.is_connected():
-        await callback.message.answer("Выкладываю в твою историю через аккаунт...")
         reversed_pieces = list(reversed(pieces))
         try:
-            for idx, piece in reversed_pieces:
+            for i, (idx, piece) in enumerate(reversed_pieces):
                 buf = image_to_bytes(piece)
                 uploaded = await user_client.upload_file(buf)
                 await user_client(functions.stories.SendStoryRequest(
                     peer=await user_client.get_input_entity('me'),
                     media=uploaded,
-                    privacy_rules=[functions.stories.InputPrivacyRule(value='all')]
+                    privacy_rules=[InputPrivacyRule(value='all')]
                 ))
-                await asyncio.sleep(1.5)
-            await callback.message.answer("Готово! Куски выложены в историю 🎉")
+                
+                # Анимация процесса выкладки
+                percent = int(((i + 1) / total) * 100)
+                bar = f"📤 Выкладываю в историю: [{ '▓' * int(percent/10) }{ '░' * (10 - int(percent/10)) }] {percent}% ({i+1}/{total})"
+                await anim_msg.edit_text(bar)
+                
+                await asyncio.sleep(1.5) # Задержка для Телеграма
+                
+            await anim_msg.edit_text("🎉 Готово! Куски выложены в твою историю!")
+            
         except Exception as e:
             logging.error(f"Ошибка юзербота: {e}")
-            await callback.message.answer(f"Ошибка выкладки: {e}\nОтправляю в чат.")
+            await anim_msg.edit_text(f"❌ Ошибка выкладки: {e}\nОтправляю в чат.")
             for idx, piece in pieces:
-                await callback.message.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
+                await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
     else:
-        await callback.message.answer("Юзербот не настроен. Отправляю куски в чат.")
+        await anim_msg.edit_text("Юзербот не настроен. Отправляю куски в чат...")
         for idx, piece in pieces:
-            await callback.message.answer_photo(
+            await anim_msg.answer_photo(
                 BufferedInputFile(image_to_bytes(piece), filename=f"part_{idx}.jpg"),
                 caption=f"{idx}/{total} (ряд {(idx-1)//cols + 1}, кол {(idx-1)%cols + 1})"
             )
             await asyncio.sleep(0.35)
+        
+        await anim_msg.edit_text("Готово! Выкладывай куски в историю по номерам.")
 
 # --- Настройка Юзербота через QR ---
 
@@ -181,7 +216,6 @@ async def setup_userbot(callback: CallbackQuery, state: FSMContext):
         
         await state.set_state(Cut.waiting_qr_scan)
         
-        # Ждем сканирования в фоне
         async def wait_for_scan():
             try:
                 await asyncio.wait_for(qr_login.wait(), timeout=60)
