@@ -2,16 +2,18 @@ import asyncio
 import io
 import os
 import logging
+import aiohttp
 from PIL import Image, ImageDraw
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
+from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID", 0))
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -57,23 +59,64 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
             idx += 1
     return pieces
 
+def make_story_format(img: Image.Image) -> Image.Image:
+    target_size = (1080, 1920)
+    img_ratio = img.width / img.height
+    target_ratio = target_size[0] / target_size[1]
+    
+    if img_ratio > target_ratio:
+        new_w = target_size[0]
+        new_h = int(new_w / img_ratio)
+    else:
+        new_h = target_size[1]
+        new_w = int(new_h * img_ratio)
+        
+    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+    story_img = Image.new("RGB", target_size, "white")
+    left = (target_size[0] - new_w) // 2
+    top = (target_size[1] - new_h) // 2
+    story_img.paste(img, (left, top))
+    return story_img
+
 def image_to_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
+# --- Функция для отправки истории через сырой API Telegram ---
+async def send_story_via_api(image_bytes: bytes, caption: str = ""):
+    async with aiohttp.ClientSession() as session:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendStory"
+        
+        data = aiohttp.FormData()
+        data.add_field('business_connection_id', OWNER_ID)  # ID твоего аккаунта
+        data.add_field('content', '{"type": "photo"}')
+        data.add_field('caption', caption)
+        data.add_field('active_period', '86400')
+        data.add_field('photo', image_bytes, filename="story.jpg", content_type="image/jpeg")
+        
+        async with session.post(url, data=data) as response:
+            res = await response.json()
+            if not res.get("ok"):
+                raise Exception(f"Telegram API error: {res}")
+            return res
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
+    if message.from_user.id != OWNER_ID:
+        return
     await message.answer(
-        "Привет! Я режу картинки для мозаики.\n\n"
+        "Привет! Я режу картинки и выкладываю их в твою историю.\n\n"
         "1. Пришли мне фото\n"
         "2. Нажми кнопку с нужной сеткой\n"
-        "3. Получишь альбом с кусками. Нажми 'Поделиться' -> 'В историю'.",
+        "3. Я выложу куски в твою историю.",
         reply_markup=get_main_keyboard()
     )
 
 @dp.message(F.photo)
 async def on_photo(message: Message, state: FSMContext):
+    if message.from_user.id != OWNER_ID:
+        return
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
@@ -87,6 +130,8 @@ async def on_photo(message: Message, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("grid_"))
 async def on_grid_button(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id != OWNER_ID:
+        return
     grid_str = callback.data.replace("grid_", "")
     cols, rows = map(int, grid_str.split("x"))
     
@@ -108,25 +153,32 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
 
-    await anim_msg.edit_text(f"Нарезано {total} кусков! Отправляю альбомом...")
+    await anim_msg.edit_text(f"Нарезано {total} кусков! Начинаю выкладывать в историю...")
 
-    media_group = []
-    for idx, piece in pieces:
-        buf = image_to_bytes(piece)
-        media_group.append(
-            InputMediaPhoto(
-                media=BufferedInputFile(buf, filename=f"part_{idx}.jpg"),
-                caption=f"{idx}/{total} (ряд {(idx-1)//cols + 1}, кол {(idx-1)%cols + 1})"
-            )
-        )
+    success = True
+    for i, (idx, piece) in enumerate(reversed(pieces)):
+        try:
+            story_piece = make_story_format(piece)
+            buf = image_to_bytes(story_piece)
 
-    # Отправляем альбомом по 10 штук (лимит Телеграма)
-    for i in range(0, len(media_group), 10):
-        chunk = media_group[i:i+10]
-        await callback.message.answer_media_group(media=chunk)
-        await asyncio.sleep(0.5)
-
-    await anim_msg.edit_text("🎉 Готово! Нажми на каждый кусок -> 'Поделиться' -> 'В историю'.")
+            await send_story_via_api(buf, caption=f"{idx}/{total}")
+            
+            await callback.message.answer(f"✅ История {idx}/{total} выложена!")
+            await asyncio.sleep(1.0)
+            
+        except Exception as e:
+            error_text = str(e)
+            logging.error(f"Ошибка истории: {error_text}")
+            success = False
+            await anim_msg.edit_text(f"❌ Ошибка: <code>{error_text}</code>")
+            break
+    
+    if success:
+        await anim_msg.edit_text(f"🎉 Готово! Все {total} историй выложены!")
+    else:
+        for idx, piece in pieces:
+            await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
+            await asyncio.sleep(0.35)
 
 async def main():
     await dp.start_polling(bot)
