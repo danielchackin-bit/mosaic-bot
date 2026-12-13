@@ -6,7 +6,7 @@ import aiohttp
 from PIL import Image, ImageDraw
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import Message, BufferedInputFile, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BusinessConnection
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -18,18 +18,17 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# Хранилище для ID пользователя и business_connection_id
-user_data = {}
+# Хранилище для business_connection_id
+business_connections = {}
 
 class Cut(StatesGroup):
-    waiting_id = State()
     waiting_grid = State()
 
 def get_main_keyboard():
     kb = [
-        [InlineKeyboardButton(text="Сетка 2x3", callback_data="grid_2x3"),
-         InlineKeyboardButton(text="Сетка 3x3", callback_data="grid_3x3")],
-        [InlineKeyboardButton(text="Сетка 4x4", callback_data="grid_4x4")]
+        [InlineKeyboardButton(text="Сетка 2x3 🧩", callback_data="grid_2x3"),
+         InlineKeyboardButton(text="Сетка 3x3 🧩", callback_data="grid_3x3")],
+        [InlineKeyboardButton(text="Сетка 4x4 🧩", callback_data="grid_4x4")]
     ]
     return InlineKeyboardMarkup(inline_keyboard=kb)
 
@@ -86,7 +85,6 @@ def image_to_bytes(img: Image.Image) -> bytes:
     img.save(buf, format="JPEG", quality=95)
     return buf.getvalue()
 
-# --- Функция для отправки истории через сырой API Telegram ---
 async def send_story_via_api(image_bytes: bytes, business_conn_id: str, caption: str = ""):
     async with aiohttp.ClientSession() as session:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendStory"
@@ -104,33 +102,36 @@ async def send_story_via_api(image_bytes: bytes, business_conn_id: str, caption:
                 raise Exception(f"Telegram API error: {res}")
             return res
 
+# --- ЛОВИМ ПОДКЛЮЧЕНИЕ TELEGRAM BUSINESS ---
+@dp.business_connection()
+async def on_business_connection(connection: BusinessConnection):
+    # Сохраняем ID подключения
+    business_connections[connection.user.id] = connection.id
+    logging.info(f"Business connection ID: {connection.id} для пользователя {connection.user.id}")
+    
+    # Отправляем приветствие
+    await bot.send_message(
+        connection.user.id, 
+        "✅ <b>Бот успешно подключен к Telegram Business!</b>\n\n"
+        "Теперь я могу выкладывать истории за тебя. Просто пришли мне фото и выбери сетку! 🚀"
+    )
+
 @dp.message(Command("start"))
 async def cmd_start(message: Message):
     await message.answer(
-        "Привет! Я режу картинки и выкладываю их в твою историю.\n\n"
-        "Для начала работы напиши свой Telegram ID (узнать можно у @userinfobot):"
+        "🌟 <b>Привет! Я бот для мозаики в историях.</b>\n\n"
+        "1. Пришли мне фото 📸\n"
+        "2. Выбери сетку 🧩\n"
+        "3. Я выложу куски в твою историю 🎉\n\n"
+        "⚠️ <b>Важно:</b> Чтобы бот работал, убедись, что он подключен в настройках <b>Telegram Business</b>."
     )
-    await dp.fsm.get_context(bot, chat_id=message.chat.id, user_id=message.from_user.id).set_state(Cut.waiting_id)
-
-@dp.message(Cut.waiting_id)
-async def process_id(message: Message, state: FSMContext):
-    try:
-        user_id = int(message.text.strip())
-        user_data[message.from_user.id] = {"owner_id": user_id, "business_conn_id": str(user_id)}
-        await state.clear()
-        await message.answer(
-            "✅ ID сохранен! Теперь пришли мне фото, и я выложу его в твою историю.",
-            reply_markup=get_main_keyboard()
-        )
-    except ValueError:
-        await message.answer("Пожалуйста, введи числовой ID.")
 
 @dp.message(F.photo)
 async def on_photo(message: Message, state: FSMContext):
-    if message.from_user.id not in user_data:
-        await message.answer("Сначала напиши /start и укажи свой ID.")
+    if message.from_user.id not in business_connections:
+        await message.answer("⚠️ Бот не видит подключение к Business. Переподключи меня в настройках Telegram Business.")
         return
-    
+        
     photo = message.photo[-1]
     file = await bot.get_file(photo.file_id)
     file_bytes = await bot.download_file(file.file_path)
@@ -138,14 +139,14 @@ async def on_photo(message: Message, state: FSMContext):
     await state.set_state(Cut.waiting_grid)
     
     await message.answer(
-        "Фото получено! Выбери сетку на клавиатуре ниже:",
+        "✅ <b>Фото получено!</b> Выбери сетку на клавиатуре ниже:",
         reply_markup=get_main_keyboard()
     )
 
 @dp.callback_query(F.data.startswith("grid_"))
 async def on_grid_button(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in user_data:
-        await callback.answer("Сначала напиши /start", show_alert=True)
+    if callback.from_user.id not in business_connections:
+        await callback.answer("Сначала переподключи бота в Business.", show_alert=True)
         return
         
     grid_str = callback.data.replace("grid_", "")
@@ -154,7 +155,7 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
     await state.clear()
     
-    anim_msg = await callback.message.answer("✂️ Режу картинку...")
+    anim_msg = await callback.message.answer("✂️ <b>Режу картинку...</b>")
     
     if "image_bytes" not in data:
         await anim_msg.edit_text("Сначала пришли мне фото!")
@@ -168,11 +169,11 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
 
     pieces = cut_image(img, cols, rows, border=3)
     total = len(pieces)
-    
-    owner_data = user_data[callback.from_user.id]
-    business_conn_id = owner_data["business_conn_id"]
+    business_conn_id = business_connections[callback.from_user.id]
 
-    await anim_msg.edit_text(f"Нарезано {total} кусков! Начинаю выкладывать в историю...")
+    # Красивая анимация загрузки
+    await anim_msg.edit_text(f"🧩 <b>Нарезано {total} кусков!</b>\nНачинаю выкладывать в историю... 🚀")
+    await asyncio.sleep(1)
 
     success = True
     for i, (idx, piece) in enumerate(reversed(pieces)):
@@ -182,18 +183,21 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
 
             await send_story_via_api(buf, business_conn_id, caption=f"{idx}/{total}")
             
-            await callback.message.answer(f"✅ История {idx}/{total} выложена!")
-            await asyncio.sleep(1.0)
+            await callback.message.answer(f"✅ История {idx}/{total} выложена! 🎉")
+            await asyncio.sleep(1.5)
             
         except Exception as e:
             error_text = str(e)
             logging.error(f"Ошибка истории: {error_text}")
             success = False
-            await anim_msg.edit_text(f"❌ Ошибка: <code>{error_text}</code>")
+            await anim_msg.edit_text(f"❌ <b>Ошибка:</b> <code>{error_text}</code>")
             break
     
     if success:
-        await anim_msg.edit_text(f"🎉 Готово! Все {total} историй выложены!")
+        await anim_msg.edit_text(
+            f"🎉 <b>Готово!</b> Все {total} историй выложены!\n"
+            f"✨ Зайди в свой профиль и посмотри на мозаику!"
+        )
     else:
         for idx, piece in pieces:
             await anim_msg.answer_photo(BufferedInputFile(image_to_bytes(piece), f"{idx}.jpg"), caption=f"{idx}/{total}")
