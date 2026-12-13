@@ -1,9 +1,9 @@
 name: Run Telegram Bot
 
 on:
-  workflow_dispatch: # Позволяет запускать бота вручную кнопкой
+  workflow_dispatch: # Позволяет запускать вручную кнопкой
   schedule:
-    - cron: '0 */5 * * *' # Автозапуск каждые 5 часов (чтобы не отключали за 6-часовой лимит)
+    - cron: '0 */5 * * *' # Автозапуск каждые 5 часов (обход лимита в 6 часов)
 
 jobs:
   run-bot:
@@ -23,4 +23,6 @@ jobs:
       - name: Run bot
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          API_ID: ${{ secrets.API_ID }}
+          API_HASH: ${{ secrets.API_HASH }}
         run: python bot.py
