@@ -12,7 +12,6 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from telethon import TelegramClient, functions
-from telethon.tl import types
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", 0))
@@ -154,8 +153,7 @@ async def on_grid_button(callback: CallbackQuery, state: FSMContext):
                 uploaded = await user_client.upload_file(buf)
                 await user_client(functions.stories.SendStoryRequest(
                     peer=await user_client.get_input_entity('me'),
-                    media=uploaded,
-                    privacy_rules=[types.InputPrivacyRuleAll()]
+                    media=uploaded
                 ))
                 
                 percent = int(((i + 1) / total) * 100)
