@@ -496,4 +496,111 @@ async def adm_add_course(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 @dp.message(States.adm_course)
-async def
+async def do_add_course(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = message.text.split("|")
+    if len(parts) == 3:
+        await db.add_course(parts[0].strip(), parts[1].strip(), parts[2].strip())
+        await message.answer("✅ Курс добавлен.")
+    else:
+        await message.answer("❌ Неверный формат.")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm_add_manual")
+async def adm_add_manual(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    await callback.message.answer("📖 Формат: Название | Контент")
+    await state.set_state(States.adm_manual)
+    await callback.answer()
+
+@dp.message(States.adm_manual)
+async def do_add_manual(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = message.text.split("|")
+    if len(parts) == 2:
+        await db.add_manual(parts[0].strip(), parts[1].strip())
+        await message.answer("✅ Мануал добавлен.")
+    else:
+        await message.answer("❌ Неверный формат.")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm_ban")
+async def adm_ban(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    await callback.message.answer("🚫 Формат: ID 1(бан)/0(разбан)")
+    await state.set_state(States.adm_ban)
+    await callback.answer()
+
+@dp.message(States.adm_ban)
+async def do_ban(message: Message, state: FSMContext):
+    if message.from_user.id not in ADMIN_IDS:
+        return
+    parts = message.text.split()
+    if len(parts) == 2 and parts[0].isdigit() and parts[1] in ("0", "1"):
+        await db.ban_user(int(parts[0]), int(parts[1]))
+        await message.answer("✅ Готово.")
+    else:
+        await message.answer("❌ Неверный формат.")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm_stars")
+async def adm_stars(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    pending = await db.get_pending_star_requests()
+    if not pending:
+        await callback.message.answer("Нет заявок.")
+        await callback.answer()
+        return
+    for r in pending:
+        req_id, user_id, amount, tx_id = r
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"star_ok_{req_id}"),
+             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"star_no_{req_id}")]
+        ])
+        await callback.message.answer(
+            f"⭐ Заявка #{req_id}\n👤 User: <code>{user_id}</code>\n💫 Сумма: <b>{amount}</b>\n🧾 TX: <code>{tx_id}</code>",
+            reply_markup=kb
+        )
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("star_ok_"))
+async def star_approve(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    req_id = int(callback.data.split("_")[2])
+    await db.set_star_request_status(req_id, "approved")
+    async with __import__("aiosqlite").connect("bot.db") as conn:
+        cur = await conn.execute("SELECT user_id, amount FROM star_requests WHERE id=?", (req_id,))
+        row = await cur.fetchone()
+    if row:
+        user_id, amount = row
+        await db.update_balance(user_id, amount * 10)
+        await db.update_stars(user_id, amount)
+        try:
+            await bot.send_message(user_id, f"✅ Пополнение на {amount}⭐ подтверждено! +{amount * 10} монет.")
+        except:
+            pass
+    await callback.message.edit_text(f"✅ Заявка #{req_id} подтверждена.")
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("star_no_"))
+async def star_reject(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    req_id = int(callback.data.split("_")[2])
+    await db.set_star_request_status(req_id, "rejected")
+    await callback.message.edit_text(f"❌ Заявка #{req_id} отклонена.")
+    await callback.answer()
+
+async def main():
+    await db.init_db()
+    logging.info("🚀 Бот запущен!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
