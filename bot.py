@@ -3,7 +3,7 @@ import io
 import os
 import logging
 import aiohttp
-from PIL import Image, ImageDraw
+from PIL import Image
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
@@ -12,8 +12,9 @@ logging.basicConfig(level=logging.INFO)
 
 business_connections = {}
 user_photos = {}
+processed_updates = set()
 
-def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
+def cut_image(image: Image.Image, cols: int, rows: int):
     image = image.convert("RGB")
     w, h = image.size
     cw = w // cols
@@ -30,14 +31,6 @@ def cut_image(image: Image.Image, cols: int, rows: int, border: int = 3):
         for c in range(cols):
             box = (c * cw, r * ch, (c + 1) * cw, (r + 1) * ch)
             piece = image.crop(box)
-
-            if border:
-                framed = Image.new("RGB", (piece.width, piece.height), "white")
-                draw = ImageDraw.Draw(framed)
-                draw.rectangle([0, 0, piece.width-1, piece.height-1], outline="white", width=border)
-                framed.paste(piece, (border, border))
-                piece = framed
-
             pieces.append((idx, piece))
             idx += 1
     return pieces
@@ -48,18 +41,15 @@ def make_story_format(img: Image.Image) -> Image.Image:
     target_ratio = target_size[0] / target_size[1]
     
     if img_ratio > target_ratio:
-        new_w = target_size[0]
-        new_h = int(new_w / img_ratio)
+        new_w = int(img.height * target_ratio)
+        left = (img.width - new_w) // 2
+        img = img.crop((left, 0, left + new_w, img.height))
     else:
-        new_h = target_size[1]
-        new_w = int(new_h * img_ratio)
-        
-    img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
-    story_img = Image.new("RGB", target_size, "white")
-    left = (target_size[0] - new_w) // 2
-    top = (target_size[1] - new_h) // 2
-    story_img.paste(img, (left, top))
-    return story_img
+        new_h = int(img.width / target_ratio)
+        top = (img.height - new_h) // 2
+        img = img.crop((0, top, img.width, top + new_h))
+    
+    return img.resize(target_size, Image.Resampling.LANCZOS)
 
 def image_to_bytes(img: Image.Image) -> bytes:
     buf = io.BytesIO()
@@ -71,7 +61,7 @@ async def api_call(method, payload=None, files=None):
         url = f"{API_URL}/{method}"
         if files:
             data = aiohttp.FormData()
-            for k, v in payload.items():
+            for k, v in (payload or {}).items():
                 data.add_field(k, str(v))
             for k, v in files.items():
                 data.add_field(k, v[0], filename=v[1], content_type="image/jpeg")
@@ -107,7 +97,7 @@ async def get_updates(offset=None):
     async with aiohttp.ClientSession() as session:
         url = f"{API_URL}/getUpdates"
         params = {"timeout": 20, "allowed_updates": ["message", "callback_query", "business_connection"]}
-        if offset:
+        if offset is not None:
             params["offset"] = offset
         async with session.get(url, params=params) as resp:
             return await resp.json()
@@ -118,22 +108,24 @@ async def animate_status(chat_id, msg_id, frames, delay=0.08):
         await asyncio.sleep(delay)
 
 async def handle_update(update):
-    # Ловим подключение Business
+    uid = update.get("update_id")
+    if uid in processed_updates:
+        return
+    processed_updates.add(uid)
+
     if "business_connection" in update:
         conn = update["business_connection"]
-        uid = conn["user"]["id"]
-        business_connections[uid] = conn["id"]
+        u = conn["user"]["id"]
+        business_connections[u] = conn["id"]
         logging.info(f"Business connection ID: {conn['id']}")
-        await send_message(uid, "✅ <b>Бот подключен к Telegram Business!</b> 🚀\n👑 Создатель: @Arhederia\n\nПришли фото 📸")
+        await send_message(u, "✅ <b>Бот подключен к Telegram Business!</b> 🚀\n👑 Создатель: @Arhederia")
 
-    # Сообщения
     if "message" in update:
         msg = update["message"]
         chat_id = msg["chat"]["id"]
         user_id = msg["from"]["id"]
         text = msg.get("text", "")
 
-        # Если сообщение пришло через бизнес-подключение, запоминаем его ID
         if "business_connection_id" in msg:
             business_connections[user_id] = msg["business_connection_id"]
 
@@ -147,7 +139,7 @@ async def handle_update(update):
                 "👑 <b>Создатель:</b> @Arhederia"
             )
             if user_id not in business_connections:
-                await send_message(chat_id, "⚠️ <i>Пока не вижу Business-подключения. Переподключи меня в Настройках Telegram Business, если ещё не сделал этого.</i>")
+                await send_message(chat_id, "⚠️ <i>Пока не вижу Business-подключения.</i>")
 
         if "photo" in msg:
             photo = msg["photo"][-1]
@@ -169,20 +161,14 @@ async def handle_update(update):
                     [{"text": "4x4 🧩", "callback_data": "grid_4x4"}]
                 ]
             }
-            await send_message(
-                chat_id,
-                "📸 <b>Фото получено!</b> Выбирай сетку: 🎛️",
-                reply_markup=keyboard
-            )
+            await send_message(chat_id, "📸 <b>Фото получено!</b> Выбирай сетку: 🎛️", reply_markup=keyboard)
 
-    # Кнопки
     if "callback_query" in update:
         cb = update["callback_query"]
         data = cb["data"]
         chat_id = cb["message"]["chat"]["id"]
         user_id = cb["from"]["id"]
         cb_id = cb["id"]
-        msg_id = cb["message"]["message_id"]
 
         await api_call("answerCallbackQuery", {"callback_query_id": cb_id})
 
@@ -197,21 +183,18 @@ async def handle_update(update):
             
             business_conn_id = business_connections.get(user_id)
             if not business_conn_id:
-                await send_message(chat_id, "⚠️ <b>Нет Business-подключения.</b>\nЗайди в Настройки → Telegram Business → Автоматизация чатов, удали и добавь бота заново. 🔄")
+                await send_message(chat_id, "⚠️ <b>Нет Business-подключения.</b> Переподключи бота.")
                 return
             
             status_msg = await api_call("sendMessage", {
-                "chat_id": chat_id,
-                "text": "✂️ <b>Режем картинку...</b>",
-                "parse_mode": "HTML"
+                "chat_id": chat_id, "text": "✂️ <b>Режем картинку...</b>", "parse_mode": "HTML"
             })
             status_id = status_msg["result"]["message_id"]
 
             img = Image.open(io.BytesIO(image_bytes))
-            pieces = cut_image(img, cols, rows, border=3)
+            pieces = cut_image(img, cols, rows)
             total = len(pieces)
 
-            # Быстрая анимация нарезки
             await animate_status(chat_id, status_id, [
                 "✂️ <b>Режем картинку</b> ░░░░░ 0%",
                 "✂️ <b>Режем картинку</b> ▓▓░░░ 40%",
@@ -226,29 +209,21 @@ async def handle_update(update):
                     
                     percent = int(((i + 1) / total) * 100)
                     bar = "▓" * (percent // 10) + "░" * (10 - percent // 10)
-                    await edit_message(
-                        chat_id, status_id,
-                        f"📤 <b>Выкладываем истории:</b>\n{bar} {percent}% ({i+1}/{total}) 🚀"
-                    )
+                    await edit_message(chat_id, status_id, f"📤 <b>Выкладываем истории:</b>\n{bar} {percent}% ({i+1}/{total}) 🚀")
 
                     res = await post_story(business_conn_id, buf, caption="")
-                    
                     if res.get("ok"):
                         await send_message(chat_id, f"✅ История {idx}/{total} выложена! 🎉")
                     else:
                         await send_message(chat_id, f"❌ Ошибка: <code>{res.get('description')}</code>")
                         break
                     
-                    await asyncio.sleep(0.1)  # Минимальная задержка для скорости
+                    await asyncio.sleep(0.1)
                 except Exception as e:
                     await send_message(chat_id, f"❌ Ошибка: <code>{e}</code>")
                     break
             
-            await edit_message(
-                chat_id, status_id,
-                f"🎉 <b>Готово! Все {total} историй выложены!</b> ✨\n"
-                f"👑 <b>Создатель:</b> @Arhederia"
-            )
+            await edit_message(chat_id, status_id, f"🎉 <b>Готово! Все {total} историй выложены!</b> ✨\n👑 <b>Создатель:</b> @Arhederia")
 
 async def main():
     offset = None
@@ -258,8 +233,8 @@ async def main():
             updates = await get_updates(offset)
             if updates.get("ok"):
                 for update in updates["result"]:
-                    await handle_update(update)
                     offset = update["update_id"] + 1
+                    await handle_update(update)
         except Exception as e:
             logging.error(f"Ошибка: {e}")
             await asyncio.sleep(1)
