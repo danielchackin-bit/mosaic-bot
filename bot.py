@@ -15,7 +15,6 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from github import Github
 
-# ========== КОНФИГ ==========
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GH_TOKEN = os.getenv("GH_TOKEN")
 REPO_NAME = os.getenv("GITHUB_REPOSITORY")
@@ -28,7 +27,6 @@ logging.basicConfig(level=logging.INFO)
 bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
 dp = Dispatcher(storage=MemoryStorage())
 
-# ========== СОСТОЯНИЯ ==========
 class States(StatesGroup):
     design_text = State()
     emoji_input = State()
@@ -39,10 +37,12 @@ class States(StatesGroup):
     adm_manual = State()
     adm_ban = State()
     guess_number = State()
+    star_amount = State()
+    star_tx = State()
+    dice_bet = State()
 
-# ========== БАЗА ДАННЫХ ==========
+# ===== БАЗА =====
 async def init_db():
-    # Скачать базу из GitHub
     if GH_TOKEN and REPO_NAME:
         try:
             g = Github(GH_TOKEN)
@@ -53,7 +53,7 @@ async def init_db():
                 f.write(data)
             logging.info("База скачана из GitHub.")
         except Exception as e:
-            logging.warning(f"База в GitHub не найдена: {e}")
+            logging.warning(f"База не найдена: {e}")
 
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("""
@@ -89,7 +89,30 @@ async def init_db():
                 emoji_id TEXT
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS star_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                amount INTEGER,
+                tx_id TEXT,
+                status TEXT DEFAULT 'pending',
+                created_at TEXT
+            )
+        """)
         await db.commit()
+
+    # Добавляем базовые мануалы, если их нет
+    manuals = await get_manuals()
+    if not manuals:
+        default_manuals = [
+            ("Как пользоваться ботом", "1. /start — меню\n2. Выбирай раздел\n3. Следуй подсказкам"),
+            ("Премиум-эмодзи", "1. /addemoji — перешли эмодзи\n2. /format — оформи текст\n3. Пересылай сообщение"),
+            ("Казино", "1. /bet 100 — рулетка\n2. /slots 100 — слоты\n3. /dice 100 — кубик\n4. /mines 100 — мины"),
+            ("Пополнение звёзд", "1. Нажми «Пополнить звёздами»\n2. Отправь звёзды @Arhederia\n3. Укажи сумму и ID\n4. Бот проверит 12 раз"),
+            ("Игры", "/dice — кубик\n/guess — угадай число\n/bet — рулетка\n/slots — слоты"),
+        ]
+        for t, c in default_manuals:
+            await add_manual(t, c)
     await sync_db()
 
 async def sync_db():
@@ -106,7 +129,6 @@ async def sync_db():
             repo.update_file(DB_FILE_IN_REPO, "Auto-update database", content, contents.sha)
         except Exception:
             repo.create_file(DB_FILE_IN_REPO, "Create database", content)
-        logging.info("База обновлена в GitHub.")
     except Exception as e:
         logging.error(f"Ошибка синхронизации: {e}")
 
@@ -189,7 +211,35 @@ async def get_user_emojis(user_id):
         cur = await db.execute("SELECT emoji, emoji_id FROM user_emojis WHERE user_id=?", (user_id,))
         return await cur.fetchall()
 
-# ========== КЛАВИАТУРЫ ==========
+async def add_star_request(user_id, amount, tx_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO star_requests (user_id, amount, tx_id, created_at) VALUES (?, ?, ?, ?)",
+            (user_id, amount, tx_id, datetime.datetime.now().isoformat())
+        )
+        await db.commit()
+    await sync_db()
+
+async def get_star_request(user_id, tx_id):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, status FROM star_requests WHERE user_id=? AND tx_id=?",
+            (user_id, tx_id)
+        )
+        return await cur.fetchone()
+
+async def set_star_request_status(req_id, status):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE star_requests SET status=? WHERE id=?", (status, req_id))
+        await db.commit()
+    await sync_db()
+
+async def get_pending_star_requests():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, user_id, amount, tx_id FROM star_requests WHERE status='pending'")
+        return await cur.fetchall()
+
+# ===== КЛАВИАТУРЫ =====
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎨 Дизайн", callback_data="menu_design"),
@@ -215,10 +265,11 @@ def admin_menu():
         [InlineKeyboardButton(text="📚 Добавить курс", callback_data="adm_add_course")],
         [InlineKeyboardButton(text="📖 Добавить мануал", callback_data="adm_add_manual")],
         [InlineKeyboardButton(text="🚫 Бан/Разбан", callback_data="adm_ban")],
+        [InlineKeyboardButton(text="⭐ Проверить пополнения", callback_data="adm_stars")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")],
     ])
 
-# ========== ХЕНДЛЕРЫ ==========
+# ===== СТАРТ =====
 @dp.message(Command("start"))
 async def start_cmd(message: Message):
     user = await get_user(message.from_user.id)
@@ -227,7 +278,6 @@ async def start_cmd(message: Message):
         return
     await message.answer(
         f"👋 <b>Привет, {message.from_user.first_name}!</b>\n\n"
-        f"Я многофункциональный бот.\n"
         f"💰 Баланс: <b>{user[2]}</b> монет\n"
         f"⭐ Звёзды: <b>{user[3]}</b>\n\n"
         f"👑 Создатель: {CREATOR}",
@@ -246,19 +296,25 @@ async def admin_cmd(message: Message):
         return
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_menu())
 
-# --- ДИЗАЙН ---
+# ===== ДИЗАЙН =====
 @dp.callback_query(F.data == "menu_design")
 async def design_menu(callback: CallbackQuery, state: FSMContext):
-    await callback.message.edit_text("🎨 <b>Дизайн-мастерская</b>\n\nПришли текст — я оформлю его.", reply_markup=back_menu())
+    await callback.message.edit_text(
+        "🎨 <b>Дизайн-мастерская</b>\n\n"
+        "Пришли текст — я оформлю его красиво (жирный, курсив, эмодзи-рамка).",
+        reply_markup=back_menu()
+    )
     await state.set_state(States.design_text)
     await callback.answer()
 
 @dp.message(States.design_text)
 async def design_text(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer(f"🎨 <b>Дизайн-текст:</b>\n\n{message.text}\n\n👑 {CREATOR}", reply_markup=back_menu())
+    t = message.text or ""
+    styled = f"✨ <b>{t}</b> ✨\n\n┌────────────┐\n👑 {CREATOR}\n└────────────┘"
+    await message.answer(styled, reply_markup=back_menu())
 
-# --- КУРСЫ ---
+# ===== КУРСЫ =====
 @dp.callback_query(F.data == "menu_courses")
 async def courses_menu(callback: CallbackQuery):
     courses = await get_courses()
@@ -282,20 +338,40 @@ async def course_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📘 <b>{course[0]}</b>\n\n{course[1]}", reply_markup=back_menu())
     await callback.answer()
 
-# --- ИГРЫ ---
+# ===== ИГРЫ =====
 @dp.callback_query(F.data == "menu_games")
 async def games_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🎮 <b>Игры</b>\n\n"
-        "1. 🎲 Кубик — /dice\n"
-        "2. 🔢 Угадай число — /guess\n",
+        "🎲 /dice 100 — кубик (ставка)\n"
+        "🔢 /guess — угадай число\n",
         reply_markup=back_menu()
     )
     await callback.answer()
 
-@dp.message(Command("dice"))
+@dp.message(F.text.startswith("/dice"))
 async def dice_cmd(message: Message):
-    await message.answer(f"🎲 Выпало: <b>{random.randint(1, 6)}</b>")
+    parts = message.text.split()
+    bet = 0
+    if len(parts) > 1 and parts[1].isdigit():
+        bet = int(parts[1])
+    if bet > 0:
+        user = await get_user(message.from_user.id)
+        if user[2] < bet:
+            await message.answer("❌ Недостаточно монет.")
+            return
+        await update_balance(message.from_user.id, -bet)
+    dice_msg = await message.answer_dice(emoji="🎲")
+    await asyncio.sleep(4)
+    value = dice_msg.dice.value
+    if bet > 0:
+        if value >= 4:
+            await update_balance(message.from_user.id, bet * 2)
+            await message.answer(f"🎉 Кубик: <b>{value}</b>\nПобеда! +{bet * 2} монет.")
+        else:
+            await message.answer(f"💀 Кубик: <b>{value}</b>\nПроигрыш. -{bet} монет.")
+    else:
+        await message.answer(f"🎲 Выпало: <b>{value}</b>")
 
 @dp.message(Command("guess"))
 async def guess_cmd(message: Message, state: FSMContext):
@@ -319,13 +395,16 @@ async def guess_attempt(message: Message, state: FSMContext):
         await message.answer(f"❌ Мимо. Загадано было {target}.")
     await state.clear()
 
-# --- КАЗИНО ---
+# ===== КАЗИНО =====
 @dp.callback_query(F.data == "menu_casino")
 async def casino_menu(callback: CallbackQuery):
     await callback.message.edit_text(
-        "🎰 <b>Казино (демо)</b>\n\n"
-        "Команда: /bet 100 — ставка 100 монет.\n"
-        "Выигрыш x2 при угадывании.",
+        "🎰 <b>Казино</b>\n\n"
+        "🎲 /dice 100 — кубик\n"
+        "🎡 /bet 100 — рулетка (чёт/нечёт)\n"
+        "🎰 /slots 100 — слоты\n"
+        "💣 /mines 100 — мины\n\n"
+        "Шансы: рулетка 48%, слоты 25%, мины 30%.",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -342,22 +421,62 @@ async def bet_cmd(message: Message):
         await message.answer("❌ Недостаточно монет.")
         return
     await update_balance(message.from_user.id, -amount)
-    if random.random() < 0.45:
+    if random.random() < 0.48:
         await update_balance(message.from_user.id, amount * 2)
-        await message.answer(f"🎉 Победа! +{amount * 2} монет.")
+        await message.answer(f"🎡 Рулетка: победа! +{amount * 2} монет.")
     else:
-        await message.answer(f"💀 Проигрыш. -{amount} монет.")
+        await message.answer(f"💀 Рулетка: проигрыш. -{amount} монет.")
 
-# --- ЗВЁЗДЫ ---
+@dp.message(F.text.startswith("/slots"))
+async def slots_cmd(message: Message):
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Формат: /slots 100")
+        return
+    amount = int(parts[1])
+    user = await get_user(message.from_user.id)
+    if user[2] < amount:
+        await message.answer("❌ Недостаточно монет.")
+        return
+    await update_balance(message.from_user.id, -amount)
+    if random.random() < 0.25:
+        await update_balance(message.from_user.id, amount * 3)
+        await message.answer("🎰 Слоты: джекпот! +3x монет.")
+    else:
+        await message.answer("🎰 Слоты: мимо. -ставка.")
+
+@dp.message(F.text.startswith("/mines"))
+async def mines_cmd(message: Message):
+    parts = message.text.split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer("Формат: /mines 100")
+        return
+    amount = int(parts[1])
+    user = await get_user(message.from_user.id)
+    if user[2] < amount:
+        await message.answer("❌ Недостаточно монет.")
+        return
+    await update_balance(message.from_user.id, -amount)
+    if random.random() < 0.30:
+        await update_balance(message.from_user.id, amount * 2)
+        await message.answer("💣 Мины: ты выжил! +2x монет.")
+    else:
+        await message.answer("💣 Мины: взрыв. -ставка.")
+
+# ===== ЗВЁЗДЫ =====
 @dp.callback_query(F.data == "menu_stars")
 async def stars_menu(callback: CallbackQuery):
     user = await get_user(callback.from_user.id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💫 Пополнить звёздами", callback_data="star_topup")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")]
+    ])
     await callback.message.edit_text(
         f"⭐ <b>Звёзды</b>\n\n"
         f"Баланс: <b>{user[2]}</b> монет\n"
         f"Звёзды: <b>{user[3]}</b>\n\n"
         f"Ежедневный бонус: /bonus",
-        reply_markup=back_menu()
+        reply_markup=kb
     )
     await callback.answer()
 
@@ -366,13 +485,56 @@ async def bonus_cmd(message: Message):
     await update_balance(message.from_user.id, 50)
     await message.answer("🎁 Ежедневный бонус: +50 монет.")
 
-# --- ПРЕМИУМ-ЭМОДЗИ ---
+@dp.callback_query(F.data == "star_topup")
+async def star_topup(callback: CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        f"💫 <b>Пополнение звёздами</b>\n\n"
+        f"1. Отправь звёзды в подарок: {CREATOR}\n"
+        f"2. Укажи сумму в звёздах\n"
+        f"3. Бот проверит 12 раз\n\n"
+        f"Напиши сумму звёзд (целое число):"
+    )
+    await state.set_state(States.star_amount)
+    await callback.answer()
+
+@dp.message(States.star_amount)
+async def star_amount_cmd(message: Message, state: FSMContext):
+    if not message.text.isdigit():
+        await message.answer("Введи целое число.")
+        return
+    amount = int(message.text)
+    await state.update_data(star_amount=amount)
+    await message.answer("✅ Теперь напиши ID транзакции (из чека или сообщения):")
+    await state.set_state(States.star_tx)
+
+@dp.message(States.star_tx)
+async def star_tx_cmd(message: Message, state: FSMContext):
+    tx_id = message.text.strip()
+    data = await state.get_data()
+    amount = data.get("star_amount", 0)
+    await add_star_request(message.from_user.id, amount, tx_id)
+
+    # Проверяем 12 раз
+    for i in range(12):
+        req = await get_star_request(message.from_user.id, tx_id)
+        if req and req[1] == "approved":
+            await update_balance(message.from_user.id, amount * 10)
+            await update_stars(message.from_user.id, amount)
+            await message.answer(f"✅ Пополнение подтверждено! +{amount * 10} монет.")
+            await state.clear()
+            return
+        await asyncio.sleep(5)
+    await message.answer("⏳ Пополнение отправлено на проверку админу.")
+    await state.clear()
+
+# ===== ПРЕМИУМ-ЭМОДЗИ =====
 @dp.callback_query(F.data == "menu_emoji")
 async def emoji_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🧩 <b>Премиум-эмодзи</b>\n\n"
-        "1. Добавить эмодзи — /addemoji (перешли сообщение)\n"
-        "2. Оформить текст — /format",
+        "1. /addemoji — добавь эмодзи (перешли)\n"
+        "2. /format — оформи текст\n"
+        "3. /ai — умное оформление\n",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -406,9 +568,17 @@ async def format_text(message: Message, state: FSMContext):
     text = message.text or ""
     for emoji, emoji_id in emojis:
         text = text.replace(emoji, f'<tg-emoji emoji-id="{emoji_id}">{emoji}</tg-emoji>')
+    if not emojis:
+        await message.answer("⚠️ У тебя нет сохранённых эмодзи. Использую встроенные.", reply_markup=back_menu())
+        text = text.replace("🔥", '<tg-emoji emoji-id="5368324170671202286">🔥</tg-emoji>')
     await message.answer(f"✨ Готово:\n\n{text}")
 
-# --- МАНУАЛЫ ---
+@dp.message(Command("ai"))
+async def ai_cmd(message: Message, state: FSMContext):
+    await state.set_state(States.design_text)
+    await message.answer("🤖 Пришли текст — я оформлю его умно (рамка, эмодзи, стиль).")
+
+# ===== МАНУАЛЫ =====
 @dp.callback_query(F.data == "menu_manuals")
 async def manuals_menu(callback: CallbackQuery):
     manuals = await get_manuals()
@@ -432,7 +602,7 @@ async def manual_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📖 <b>{manual[0]}</b>\n\n{manual[1]}", reply_markup=back_menu())
     await callback.answer()
 
-# --- АДМИНКА ---
+# ===== АДМИНКА =====
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
@@ -539,14 +709,4 @@ async def do_ban(message: Message, state: FSMContext):
         await ban_user(int(parts[0]), int(parts[1]))
         await message.answer("✅ Готово.")
     else:
-        await message.answer("❌ Неверный формат.")
-    await state.clear()
-
-# ========== ЗАПУСК ==========
-async def main():
-    await init_db()
-    logging.info("🚀 Бот запущен!")
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+        await message.answer("❌
