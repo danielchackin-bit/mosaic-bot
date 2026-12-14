@@ -1,5 +1,4 @@
 import asyncio
-import io
 import os
 import logging
 import random
@@ -8,12 +7,12 @@ import base64
 import aiosqlite
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton, BufferedInputFile
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
-from github import Github
+from github import Github, Auth
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 GH_TOKEN = os.getenv("GH_TOKEN")
@@ -39,13 +38,11 @@ class States(StatesGroup):
     guess_number = State()
     star_amount = State()
     star_tx = State()
-    dice_bet = State()
 
-# ===== БАЗА =====
 async def init_db():
     if GH_TOKEN and REPO_NAME:
         try:
-            g = Github(GH_TOKEN)
+            g = Github(auth=Auth.Token(GH_TOKEN))
             repo = g.get_repo(REPO_NAME)
             contents = repo.get_contents(DB_FILE_IN_REPO)
             data = base64.b64decode(contents.content)
@@ -101,7 +98,6 @@ async def init_db():
         """)
         await db.commit()
 
-    # Добавляем базовые мануалы, если их нет
     manuals = await get_manuals()
     if not manuals:
         default_manuals = [
@@ -109,7 +105,6 @@ async def init_db():
             ("Премиум-эмодзи", "1. /addemoji — перешли эмодзи\n2. /format — оформи текст\n3. Пересылай сообщение"),
             ("Казино", "1. /bet 100 — рулетка\n2. /slots 100 — слоты\n3. /dice 100 — кубик\n4. /mines 100 — мины"),
             ("Пополнение звёзд", "1. Нажми «Пополнить звёздами»\n2. Отправь звёзды @Arhederia\n3. Укажи сумму и ID\n4. Бот проверит 12 раз"),
-            ("Игры", "/dice — кубик\n/guess — угадай число\n/bet — рулетка\n/slots — слоты"),
         ]
         for t, c in default_manuals:
             await add_manual(t, c)
@@ -122,7 +117,7 @@ async def sync_db():
         with open(DB_PATH, "rb") as f:
             data = f.read()
         content = base64.b64encode(data).decode()
-        g = Github(GH_TOKEN)
+        g = Github(auth=Auth.Token(GH_TOKEN))
         repo = g.get_repo(REPO_NAME)
         try:
             contents = repo.get_contents(DB_FILE_IN_REPO)
@@ -228,18 +223,11 @@ async def get_star_request(user_id, tx_id):
         )
         return await cur.fetchone()
 
-async def set_star_request_status(req_id, status):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE star_requests SET status=? WHERE id=?", (status, req_id))
-        await db.commit()
-    await sync_db()
-
 async def get_pending_star_requests():
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute("SELECT id, user_id, amount, tx_id FROM star_requests WHERE status='pending'")
         return await cur.fetchall()
 
-# ===== КЛАВИАТУРЫ =====
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎨 Дизайн", callback_data="menu_design"),
@@ -269,7 +257,6 @@ def admin_menu():
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")],
     ])
 
-# ===== СТАРТ =====
 @dp.message(Command("start"))
 async def start_cmd(message: Message):
     user = await get_user(message.from_user.id)
@@ -296,12 +283,10 @@ async def admin_cmd(message: Message):
         return
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_menu())
 
-# ===== ДИЗАЙН =====
 @dp.callback_query(F.data == "menu_design")
 async def design_menu(callback: CallbackQuery, state: FSMContext):
     await callback.message.edit_text(
-        "🎨 <b>Дизайн-мастерская</b>\n\n"
-        "Пришли текст — я оформлю его красиво (жирный, курсив, эмодзи-рамка).",
+        "🎨 <b>Дизайн-мастерская</b>\n\nПришли текст — я оформлю его красиво.",
         reply_markup=back_menu()
     )
     await state.set_state(States.design_text)
@@ -314,7 +299,6 @@ async def design_text(message: Message, state: FSMContext):
     styled = f"✨ <b>{t}</b> ✨\n\n┌────────────┐\n👑 {CREATOR}\n└────────────┘"
     await message.answer(styled, reply_markup=back_menu())
 
-# ===== КУРСЫ =====
 @dp.callback_query(F.data == "menu_courses")
 async def courses_menu(callback: CallbackQuery):
     courses = await get_courses()
@@ -338,12 +322,11 @@ async def course_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📘 <b>{course[0]}</b>\n\n{course[1]}", reply_markup=back_menu())
     await callback.answer()
 
-# ===== ИГРЫ =====
 @dp.callback_query(F.data == "menu_games")
 async def games_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🎮 <b>Игры</b>\n\n"
-        "🎲 /dice 100 — кубик (ставка)\n"
+        "🎲 /dice 100 — кубик\n"
         "🔢 /guess — угадай число\n",
         reply_markup=back_menu()
     )
@@ -352,9 +335,7 @@ async def games_menu(callback: CallbackQuery):
 @dp.message(F.text.startswith("/dice"))
 async def dice_cmd(message: Message):
     parts = message.text.split()
-    bet = 0
-    if len(parts) > 1 and parts[1].isdigit():
-        bet = int(parts[1])
+    bet = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
     if bet > 0:
         user = await get_user(message.from_user.id)
         if user[2] < bet:
@@ -395,16 +376,14 @@ async def guess_attempt(message: Message, state: FSMContext):
         await message.answer(f"❌ Мимо. Загадано было {target}.")
     await state.clear()
 
-# ===== КАЗИНО =====
 @dp.callback_query(F.data == "menu_casino")
 async def casino_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🎰 <b>Казино</b>\n\n"
         "🎲 /dice 100 — кубик\n"
-        "🎡 /bet 100 — рулетка (чёт/нечёт)\n"
+        "🎡 /bet 100 — рулетка\n"
         "🎰 /slots 100 — слоты\n"
-        "💣 /mines 100 — мины\n\n"
-        "Шансы: рулетка 48%, слоты 25%, мины 30%.",
+        "💣 /mines 100 — мины",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -463,7 +442,6 @@ async def mines_cmd(message: Message):
     else:
         await message.answer("💣 Мины: взрыв. -ставка.")
 
-# ===== ЗВЁЗДЫ =====
 @dp.callback_query(F.data == "menu_stars")
 async def stars_menu(callback: CallbackQuery):
     user = await get_user(callback.from_user.id)
@@ -492,7 +470,7 @@ async def star_topup(callback: CallbackQuery, state: FSMContext):
         f"1. Отправь звёзды в подарок: {CREATOR}\n"
         f"2. Укажи сумму в звёздах\n"
         f"3. Бот проверит 12 раз\n\n"
-        f"Напиши сумму звёзд (целое число):"
+        f"Напиши сумму звёзд:"
     )
     await state.set_state(States.star_amount)
     await callback.answer()
@@ -502,9 +480,8 @@ async def star_amount_cmd(message: Message, state: FSMContext):
     if not message.text.isdigit():
         await message.answer("Введи целое число.")
         return
-    amount = int(message.text)
-    await state.update_data(star_amount=amount)
-    await message.answer("✅ Теперь напиши ID транзакции (из чека или сообщения):")
+    await state.update_data(star_amount=int(message.text))
+    await message.answer("✅ Теперь напиши ID транзакции:")
     await state.set_state(States.star_tx)
 
 @dp.message(States.star_tx)
@@ -513,9 +490,7 @@ async def star_tx_cmd(message: Message, state: FSMContext):
     data = await state.get_data()
     amount = data.get("star_amount", 0)
     await add_star_request(message.from_user.id, amount, tx_id)
-
-    # Проверяем 12 раз
-    for i in range(12):
+    for _ in range(12):
         req = await get_star_request(message.from_user.id, tx_id)
         if req and req[1] == "approved":
             await update_balance(message.from_user.id, amount * 10)
@@ -527,14 +502,13 @@ async def star_tx_cmd(message: Message, state: FSMContext):
     await message.answer("⏳ Пополнение отправлено на проверку админу.")
     await state.clear()
 
-# ===== ПРЕМИУМ-ЭМОДЗИ =====
 @dp.callback_query(F.data == "menu_emoji")
 async def emoji_menu(callback: CallbackQuery):
     await callback.message.edit_text(
         "🧩 <b>Премиум-эмодзи</b>\n\n"
-        "1. /addemoji — добавь эмодзи (перешли)\n"
+        "1. /addemoji — добавь эмодзи\n"
         "2. /format — оформи текст\n"
-        "3. /ai — умное оформление\n",
+        "3. /ai — умное оформление",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -569,16 +543,14 @@ async def format_text(message: Message, state: FSMContext):
     for emoji, emoji_id in emojis:
         text = text.replace(emoji, f'<tg-emoji emoji-id="{emoji_id}">{emoji}</tg-emoji>')
     if not emojis:
-        await message.answer("⚠️ У тебя нет сохранённых эмодзи. Использую встроенные.", reply_markup=back_menu())
         text = text.replace("🔥", '<tg-emoji emoji-id="5368324170671202286">🔥</tg-emoji>')
     await message.answer(f"✨ Готово:\n\n{text}")
 
 @dp.message(Command("ai"))
 async def ai_cmd(message: Message, state: FSMContext):
     await state.set_state(States.design_text)
-    await message.answer("🤖 Пришли текст — я оформлю его умно (рамка, эмодзи, стиль).")
+    await message.answer("🤖 Пришли текст — я оформлю его.")
 
-# ===== МАНУАЛЫ =====
 @dp.callback_query(F.data == "menu_manuals")
 async def manuals_menu(callback: CallbackQuery):
     manuals = await get_manuals()
@@ -602,7 +574,6 @@ async def manual_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📖 <b>{manual[0]}</b>\n\n{manual[1]}", reply_markup=back_menu())
     await callback.answer()
 
-# ===== АДМИНКА =====
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
@@ -709,4 +680,26 @@ async def do_ban(message: Message, state: FSMContext):
         await ban_user(int(parts[0]), int(parts[1]))
         await message.answer("✅ Готово.")
     else:
-        await message.answer("❌
+        await message.answer("❌ Неверный формат.")
+    await state.clear()
+
+@dp.callback_query(F.data == "adm_stars")
+async def adm_stars(callback: CallbackQuery):
+    if callback.from_user.id not in ADMIN_IDS:
+        return
+    pending = await get_pending_star_requests()
+    if not pending:
+        await callback.message.answer("Нет заявок на пополнение.")
+        await callback.answer()
+        return
+    lines = [f"ID: {r[0]} | User: {r[1]} | {r[2]}⭐ | TX: {r[3]}" for r in pending]
+    await callback.message.answer("⭐ <b>Заявки:</b>\n\n" + "\n".join(lines))
+    await callback.answer()
+
+async def main():
+    await init_db()
+    logging.info("🚀 Бот запущен!")
+    await dp.start_polling(bot)
+
+if __name__ == "__main__":
+    asyncio.run(main())
