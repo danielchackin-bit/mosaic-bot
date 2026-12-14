@@ -46,9 +46,12 @@ async def init_db():
             repo = g.get_repo(REPO_NAME)
             contents = repo.get_contents(DB_FILE_IN_REPO)
             data = base64.b64decode(contents.content)
-            with open(DB_PATH, "wb") as f:
-                f.write(data)
-            logging.info("База скачана из GitHub.")
+            if data.startswith(b"SQLite format 3"):
+                with open(DB_PATH, "wb") as f:
+                    f.write(data)
+                logging.info("База скачана из GitHub.")
+            else:
+                logging.warning("Файл в GitHub не является SQLite-базой, игнорирую.")
         except Exception as e:
             logging.warning(f"База не найдена: {e}")
 
@@ -116,6 +119,9 @@ async def sync_db():
     try:
         with open(DB_PATH, "rb") as f:
             data = f.read()
+        if not data.startswith(b"SQLite format 3"):
+            logging.warning("Локальная база не SQLite, синхронизация отменена.")
+            return
         content = base64.b64encode(data).decode()
         g = Github(auth=Auth.Token(GH_TOKEN))
         repo = g.get_repo(REPO_NAME)
