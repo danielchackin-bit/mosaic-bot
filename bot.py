@@ -38,7 +38,9 @@ class States(StatesGroup):
     guess_number = State()
     star_amount = State()
     star_tx = State()
+    adm_give_stars = State()
 
+# ===== БАЗА =====
 async def init_db():
     if GH_TOKEN and REPO_NAME:
         try:
@@ -99,18 +101,36 @@ async def init_db():
                 created_at TEXT
             )
         """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS cases (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT,
+                price INTEGER,
+                rewards TEXT
+            )
+        """)
         await db.commit()
 
+    # Базовые мануалы
     manuals = await get_manuals()
     if not manuals:
         default_manuals = [
             ("Как пользоваться ботом", "1. /start — меню\n2. Выбирай раздел\n3. Следуй подсказкам"),
-            ("Премиум-эмодзи", "1. /addemoji — перешли эмодзи\n2. /format — оформи текст\n3. Пересылай сообщение"),
+            ("Премиум-эмодзи", "1. /addemoji — перешли эмодзи\n2. /format — оформи текст"),
             ("Казино", "1. /bet 100 — рулетка\n2. /slots 100 — слоты\n3. /dice 100 — кубик\n4. /mines 100 — мины"),
-            ("Пополнение звёзд", "1. Нажми «Пополнить звёздами»\n2. Отправь звёзды @Arhederia\n3. Укажи сумму и ID\n4. Бот проверит 12 раз"),
+            ("Кейсы", "1. Открой раздел «Кейсы»\n2. Выбери кейс\n3. Получи приз: монеты, звёзды, NFT"),
+            ("Пополнение звёзд", "1. Нажми «Пополнить звёздами»\n2. Отправь звёзды @Arhederia\n3. Укажи сумму и ID\n4. Админ подтвердит"),
         ]
         for t, c in default_manuals:
             await add_manual(t, c)
+
+    # Базовые кейсы
+    cases = await get_cases()
+    if not cases:
+        await add_case("Обычный кейс", 100, "coins:50:40,coins:100:30,coins:200:15,stars:1:10,nft:1:5")
+        await add_case("Редкий кейс", 300, "coins:200:35,coins:500:30,stars:2:20,nft:1:10,nft:2:5")
+        await add_case("Легендарный кейс", 1000, "coins:1000:30,stars:5:25,nft:1:25,nft:3:15,nft:5:5")
+
     await sync_db()
 
 async def sync_db():
@@ -120,7 +140,6 @@ async def sync_db():
         with open(DB_PATH, "rb") as f:
             data = f.read()
         if not data.startswith(b"SQLite format 3"):
-            logging.warning("Локальная база не SQLite, синхронизация отменена.")
             return
         content = base64.b64encode(data).decode()
         g = Github(auth=Auth.Token(GH_TOKEN))
@@ -234,6 +253,24 @@ async def get_pending_star_requests():
         cur = await db.execute("SELECT id, user_id, amount, tx_id FROM star_requests WHERE status='pending'")
         return await cur.fetchall()
 
+async def set_star_request_status(req_id, status):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("UPDATE star_requests SET status=? WHERE id=?", (status, req_id))
+        await db.commit()
+    await sync_db()
+
+async def add_case(name, price, rewards):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT INTO cases (name, price, rewards) VALUES (?, ?, ?)", (name, price, rewards))
+        await db.commit()
+    await sync_db()
+
+async def get_cases():
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT id, name, price, rewards FROM cases")
+        return await cur.fetchall()
+
+# ===== КЛАВИАТУРЫ =====
 def main_menu():
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🎨 Дизайн", callback_data="menu_design"),
@@ -242,8 +279,9 @@ def main_menu():
          InlineKeyboardButton(text="🎮 Игры", callback_data="menu_games")],
         [InlineKeyboardButton(text="🎰 Казино", callback_data="menu_casino"),
          InlineKeyboardButton(text="⭐ Звёзды", callback_data="menu_stars")],
-        [InlineKeyboardButton(text="📖 Мануалы", callback_data="menu_manuals"),
-         InlineKeyboardButton(text="👑 Создатель", url="https://t.me/Arhederia")],
+        [InlineKeyboardButton(text="🎁 Кейсы", callback_data="menu_cases"),
+         InlineKeyboardButton(text="📖 Мануалы", callback_data="menu_manuals")],
+        [InlineKeyboardButton(text="👑 Создатель", url="https://t.me/Arhederia")]
     ])
 
 def back_menu():
@@ -256,6 +294,7 @@ def admin_menu():
         [InlineKeyboardButton(text="📊 Статистика", callback_data="adm_stats")],
         [InlineKeyboardButton(text="📢 Рассылка", callback_data="adm_broadcast")],
         [InlineKeyboardButton(text="💸 Выдать валюту", callback_data="adm_give")],
+        [InlineKeyboardButton(text="⭐ Выдать звёзды", callback_data="adm_give_stars")],
         [InlineKeyboardButton(text="📚 Добавить курс", callback_data="adm_add_course")],
         [InlineKeyboardButton(text="📖 Добавить мануал", callback_data="adm_add_manual")],
         [InlineKeyboardButton(text="🚫 Бан/Разбан", callback_data="adm_ban")],
@@ -263,6 +302,7 @@ def admin_menu():
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")],
     ])
 
+# ===== СТАРТ =====
 @dp.message(Command("start"))
 async def start_cmd(message: Message):
     user = await get_user(message.from_user.id)
@@ -289,12 +329,10 @@ async def admin_cmd(message: Message):
         return
     await message.answer("🛠 <b>Админ-панель</b>", reply_markup=admin_menu())
 
+# ===== ДИЗАЙН =====
 @dp.callback_query(F.data == "menu_design")
 async def design_menu(callback: CallbackQuery, state: FSMContext):
-    await callback.message.edit_text(
-        "🎨 <b>Дизайн-мастерская</b>\n\nПришли текст — я оформлю его красиво.",
-        reply_markup=back_menu()
-    )
+    await callback.message.edit_text("🎨 <b>Дизайн-мастерская</b>\n\nПришли текст — я оформлю его красиво.", reply_markup=back_menu())
     await state.set_state(States.design_text)
     await callback.answer()
 
@@ -305,6 +343,7 @@ async def design_text(message: Message, state: FSMContext):
     styled = f"✨ <b>{t}</b> ✨\n\n┌────────────┐\n👑 {CREATOR}\n└────────────┘"
     await message.answer(styled, reply_markup=back_menu())
 
+# ===== КУРСЫ =====
 @dp.callback_query(F.data == "menu_courses")
 async def courses_menu(callback: CallbackQuery):
     courses = await get_courses()
@@ -328,12 +367,11 @@ async def course_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📘 <b>{course[0]}</b>\n\n{course[1]}", reply_markup=back_menu())
     await callback.answer()
 
+# ===== ИГРЫ =====
 @dp.callback_query(F.data == "menu_games")
 async def games_menu(callback: CallbackQuery):
     await callback.message.edit_text(
-        "🎮 <b>Игры</b>\n\n"
-        "🎲 /dice 100 — кубик\n"
-        "🔢 /guess — угадай число\n",
+        "🎮 <b>Игры</b>\n\n🎲 /dice 100 — кубик\n🔢 /guess — угадай число\n",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -382,14 +420,11 @@ async def guess_attempt(message: Message, state: FSMContext):
         await message.answer(f"❌ Мимо. Загадано было {target}.")
     await state.clear()
 
+# ===== КАЗИНО =====
 @dp.callback_query(F.data == "menu_casino")
 async def casino_menu(callback: CallbackQuery):
     await callback.message.edit_text(
-        "🎰 <b>Казино</b>\n\n"
-        "🎲 /dice 100 — кубик\n"
-        "🎡 /bet 100 — рулетка\n"
-        "🎰 /slots 100 — слоты\n"
-        "💣 /mines 100 — мины",
+        "🎰 <b>Казино</b>\n\n🎲 /dice 100 — кубик\n🎡 /bet 100 — рулетка\n🎰 /slots 100 — слоты\n💣 /mines 100 — мины",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -448,6 +483,7 @@ async def mines_cmd(message: Message):
     else:
         await message.answer("💣 Мины: взрыв. -ставка.")
 
+# ===== ЗВЁЗДЫ =====
 @dp.callback_query(F.data == "menu_stars")
 async def stars_menu(callback: CallbackQuery):
     user = await get_user(callback.from_user.id)
@@ -456,10 +492,7 @@ async def stars_menu(callback: CallbackQuery):
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")]
     ])
     await callback.message.edit_text(
-        f"⭐ <b>Звёзды</b>\n\n"
-        f"Баланс: <b>{user[2]}</b> монет\n"
-        f"Звёзды: <b>{user[3]}</b>\n\n"
-        f"Ежедневный бонус: /bonus",
+        f"⭐ <b>Звёзды</b>\n\nБаланс: <b>{user[2]}</b> монет\nЗвёзды: <b>{user[3]}</b>\n\nЕжедневный бонус: /bonus",
         reply_markup=kb
     )
     await callback.answer()
@@ -508,13 +541,11 @@ async def star_tx_cmd(message: Message, state: FSMContext):
     await message.answer("⏳ Пополнение отправлено на проверку админу.")
     await state.clear()
 
+# ===== ПРЕМИУМ-ЭМОДЗИ =====
 @dp.callback_query(F.data == "menu_emoji")
 async def emoji_menu(callback: CallbackQuery):
     await callback.message.edit_text(
-        "🧩 <b>Премиум-эмодзи</b>\n\n"
-        "1. /addemoji — добавь эмодзи\n"
-        "2. /format — оформи текст\n"
-        "3. /ai — умное оформление",
+        "🧩 <b>Премиум-эмодзи</b>\n\n1. /addemoji — добавь эмодзи\n2. /format — оформи текст\n3. /ai — умное оформление",
         reply_markup=back_menu()
     )
     await callback.answer()
@@ -557,6 +588,7 @@ async def ai_cmd(message: Message, state: FSMContext):
     await state.set_state(States.design_text)
     await message.answer("🤖 Пришли текст — я оформлю его.")
 
+# ===== МАНУАЛЫ =====
 @dp.callback_query(F.data == "menu_manuals")
 async def manuals_menu(callback: CallbackQuery):
     manuals = await get_manuals()
@@ -580,6 +612,76 @@ async def manual_view(callback: CallbackQuery):
     await callback.message.edit_text(f"📖 <b>{manual[0]}</b>\n\n{manual[1]}", reply_markup=back_menu())
     await callback.answer()
 
+# ===== КЕЙСЫ =====
+@dp.callback_query(F.data == "menu_cases")
+async def cases_menu(callback: CallbackQuery):
+    cases = await get_cases()
+    if not cases:
+        await callback.message.edit_text("🎁 Кейсов нет.", reply_markup=back_menu())
+        await callback.answer()
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"🎁 {c[1]} ({c[2]} монет)", callback_data=f"case_open_{c[0]}")] for c in cases
+    ] + [[InlineKeyboardButton(text="⬅️ Назад", callback_data="main_menu")]])
+    await callback.message.edit_text("🎁 <b>Выбери кейс:</b>", reply_markup=kb)
+    await callback.answer()
+
+@dp.callback_query(F.data.startswith("case_open_"))
+async def case_open(callback: CallbackQuery):
+    cid = int(callback.data.split("_")[2])
+    cases = await get_cases()
+    case = next((c for c in cases if c[0] == cid), None)
+    if not case:
+        await callback.answer("Кейс не найден.", show_alert=True)
+        return
+    price = case[2]
+    user = await get_user(callback.from_user.id)
+    if user[2] < price:
+        await callback.answer("❌ Недостаточно монет.", show_alert=True)
+        return
+    await update_balance(callback.from_user.id, -price)
+
+    # Парсим призы: type:value:chance,...
+    rewards = case[3].split(",")
+    parsed = []
+    total_chance = 0
+    for r in rewards:
+        parts = r.split(":")
+        if len(parts) == 3:
+            rtype, rvalue, rchance = parts[0], int(parts[1]), int(parts[2])
+            parsed.append((rtype, rvalue, rchance))
+            total_chance += rchance
+
+    roll = random.randint(1, max(total_chance, 1))
+    current = 0
+    prize = parsed[-1]
+    for p in parsed:
+        current += p[2]
+        if roll <= current:
+            prize = p
+            break
+
+    rtype, rvalue, _ = prize
+    if rtype == "coins":
+        await update_balance(callback.from_user.id, rvalue)
+        result = f"💰 +{rvalue} монет"
+    elif rtype == "stars":
+        await update_stars(callback.from_user.id, rvalue)
+        result = f"⭐ +{rvalue} звёзд"
+    elif rtype == "nft":
+        await update_balance(callback.from_user.id, rvalue * 1000)
+        result = f"🖼 NFT #{rvalue} (начислено {rvalue * 1000} монет)"
+    else:
+        result = "🎁 Приз"
+
+    await callback.message.answer(
+        f"🎉 <b>Ты открыл {case[1]}!</b>\n\n"
+        f"🏆 Приз: {result}\n\n"
+        f"👑 {CREATOR}"
+    )
+    await callback.answer()
+
+# ===== АДМИНКА =====
 @dp.callback_query(F.data == "adm_stats")
 async def adm_stats(callback: CallbackQuery):
     if callback.from_user.id not in ADMIN_IDS:
@@ -629,83 +731,14 @@ async def do_give(message: Message, state: FSMContext):
         await message.answer("❌ Неверный формат.")
     await state.clear()
 
-@dp.callback_query(F.data == "adm_add_course")
-async def adm_add_course(callback: CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data == "adm_give_stars")
+async def adm_give_stars(callback: CallbackQuery, state: FSMContext):
     if callback.from_user.id not in ADMIN_IDS:
         return
-    await callback.message.answer("📚 Формат: Название | Описание | Контент")
-    await state.set_state(States.adm_course)
+    await callback.message.answer("⭐ Формат: ID количество")
+    await state.set_state(States.adm_give_stars)
     await callback.answer()
 
-@dp.message(States.adm_course)
-async def do_add_course(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    parts = message.text.split("|")
-    if len(parts) == 3:
-        await add_course(parts[0].strip(), parts[1].strip(), parts[2].strip())
-        await message.answer("✅ Курс добавлен.")
-    else:
-        await message.answer("❌ Неверный формат.")
-    await state.clear()
-
-@dp.callback_query(F.data == "adm_add_manual")
-async def adm_add_manual(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        return
-    await callback.message.answer("📖 Формат: Название | Контент")
-    await state.set_state(States.adm_manual)
-    await callback.answer()
-
-@dp.message(States.adm_manual)
-async def do_add_manual(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    parts = message.text.split("|")
-    if len(parts) == 2:
-        await add_manual(parts[0].strip(), parts[1].strip())
-        await message.answer("✅ Мануал добавлен.")
-    else:
-        await message.answer("❌ Неверный формат.")
-    await state.clear()
-
-@dp.callback_query(F.data == "adm_ban")
-async def adm_ban(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in ADMIN_IDS:
-        return
-    await callback.message.answer("🚫 Формат: ID 1(бан)/0(разбан)")
-    await state.set_state(States.adm_ban)
-    await callback.answer()
-
-@dp.message(States.adm_ban)
-async def do_ban(message: Message, state: FSMContext):
-    if message.from_user.id not in ADMIN_IDS:
-        return
-    parts = message.text.split()
-    if len(parts) == 2 and parts[0].isdigit() and parts[1] in ("0", "1"):
-        await ban_user(int(parts[0]), int(parts[1]))
-        await message.answer("✅ Готово.")
-    else:
-        await message.answer("❌ Неверный формат.")
-    await state.clear()
-
-@dp.callback_query(F.data == "adm_stars")
-async def adm_stars(callback: CallbackQuery):
-    if callback.from_user.id not in ADMIN_IDS:
-        return
-    pending = await get_pending_star_requests()
-    if not pending:
-        await callback.message.answer("Нет заявок на пополнение.")
-        await callback.answer()
-        return
-    lines = [f"ID: {r[0]} | User: {r[1]} | {r[2]}⭐ | TX: {r[3]}" for r in pending]
-    await callback.message.answer("⭐ <b>Заявки:</b>\n\n" + "\n".join(lines))
-    await callback.answer()
-
-async def main():
-    await init_db()
-    logging.info("🚀 Бот запущен!")
-    await dp.start_polling(bot)
-
-if __name__ == "__main__":
-    asyncio.run(main())
+@dp.message(States.adm_give_stars)
+async def do_give_stars(message: Message, state: FSMContext):
+    if
